@@ -29,3 +29,7 @@ Thumbs.db
 *.key
 *.pem
 credentials.json
+
+# market cache
+data/cache.json
+data/history.json
