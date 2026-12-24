@@ -1,0 +1,4 @@
+anyio==4.16.0
+flet==1.1.4
+httpcore==1.0.9
+httpx==0.29.0
