@@ -1,35 +1,15 @@
-# Environment
-.env
-.env.local
-*.env
-
-# Python
 __pycache__/
-*.py[cod]
-*.egg-info/
-dist/
-build/
-.venv/
-venv/
-
-# Node
-node_modules/
-npm-debug.log
-
-# IDE
-.vscode/
-.idea/
-*.swp
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Secrets
-*.key
-*.pem
-credentials.json
-
-# market cache
+*.pyc
+*.log
+app/data/cache.json
+app/data/history.json
+app/data/price_hist.json
+app/data/raw_response.txt
+app/data/diag.txt
+app/data/crash.log
 data/cache.json
 data/history.json
+data/price_hist.json
+data/raw_response.txt
+data/diag.txt
+data/crash.log
