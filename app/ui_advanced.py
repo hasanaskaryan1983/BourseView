@@ -48,6 +48,7 @@ class Advanced:
         S.setdefault("coin_sel", None); S.setdefault("coin_rial", False); S.setdefault("coin_hist", {})
         S.setdefault("saved_filters", [])
         S.setdefault("pf_form", dict(side="buy", qty="", price=""))
+        S.setdefault("ind_sel", None); S.setdefault("ps_sym", None)
         self.chart_view = ChartView(ctx)
 
     # ================= common =================
@@ -1271,6 +1272,124 @@ class Advanced:
                              on_click=lambda e, r=r: (DB.pf_delete(r["id"]), self.render()))]))
         out.append(ft.Container(padding=8, border_radius=10, bgcolor=self.op(0.03, self.W),
                                 content=ft.Column(spacing=3, controls=recs)))
+        return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+
+    # ================= صنایع (پلاتینیوم) =================
+    def industry_view(self):
+        S = self.S
+        caps = S.get("caps") or {}
+        out = [self.sec_title("تحلیل صنایع")]
+        if not caps.get("industry_filter"):
+            out.append(ft.Container(padding=14, border_radius=14, bgcolor=self.SURF,
+                                    border=ft.Border.all(1, self.op(0.4, self.ORANGE)),
+                                    content=ft.Text("🔒 فیلتر و رتبه‌بندی صنایع مخصوص پلن پلاتینیوم است.", size=12, color=self.ORANGE)))
+            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+        stocks = [s for s in S["stocks"] if s.get("price") and self.is_main(s)]
+        by = {}
+        for s in stocks:
+            by.setdefault(self.GRP.get(s["sym"], "سایر") or "سایر", []).append(s)
+        if not by:
+            out.append(ft.Text("داده‌ای برای تحلیل صنایع نیست.", size=11, color=self.TXT2))
+            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+
+        def ind_stats(items):
+            rets = [self.chg(s, "1d") or 0 for s in items]
+            val = sum((s["price"] * s.get("vol", 0)) for s in items)
+            return dict(n=len(items), avg=(sum(rets) / len(rets)) if rets else 0, val=val,
+                        pos=sum(1 for r in rets if r >= 0), items=items)
+        stats = {g: ind_stats(items) for g, items in by.items()}
+        rank = sorted(stats.items(), key=lambda kv: kv[1]["avg"], reverse=True)
+        sel = S.get("ind_sel") if S.get("ind_sel") in by else rank[0][0]
+        out.append(ft.Text("رتبه‌بندی صنایع بر اساس میانگین بازدهی روز", size=12, color=self.TXT, weight=ft.FontWeight.BOLD))
+        rcards = []
+        for i, (g, st) in enumerate(rank[:8]):
+            col = self.GREEN if st["avg"] >= 0 else self.RED
+            rcards.append(ft.Container(width=150, padding=8, border_radius=10,
+                                       bgcolor=self.op(0.14, self.GOLD) if g == sel else self.SURF,
+                                       border=ft.Border.all(1, self.op(0.6, self.GOLD) if g == sel else self.LINE),
+                                       on_click=lambda e, g=g: (S.update(ind_sel=g), self.render()),
+                                       content=ft.Column(spacing=1, controls=[
+                                           ft.Text(f"{self.fa(i + 1)}. {g}", size=10, color=self.TXT, weight=ft.FontWeight.BOLD, max_lines=1),
+                                           ft.Text(('+' if st["avg"] >= 0 else '') + self.dec(st["avg"], 2) + "٪", size=13, color=col, weight=ft.FontWeight.BOLD),
+                                           ft.Text(f"{self.fa(st['n'])} نماد • {self.fa(st['pos'])} مثبت", size=8, color=self.TXT2)])))
+        out.append(ft.Row(spacing=6, run_spacing=6, wrap=True, rtl=True, controls=rcards))
+        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
+            self.pill(g, g == sel, self.GOLD, lambda e, g=g: (S.update(ind_sel=g), self.render()))
+            for g in sorted(by)]))
+        st = stats[sel]
+        out.append(ft.Row(spacing=6, rtl=True, controls=[
+            self.stat("تعداد نماد", self.fa(st["n"]), self.BLUE),
+            self.stat("میانگین بازدهی روز", ("+" if st["avg"] >= 0 else "") + self.dec(st["avg"], 2) + "٪", self.GREEN if st["avg"] >= 0 else self.RED),
+            self.stat("ارزش معاملات (ریال)", self.money(st["val"]), self.TXT)]))
+        ranked = sorted(st["items"], key=lambda s: (self.chg(s, "1d") or 0), reverse=True)
+        out.append(ft.Text(f"نمادهای صنعت «{sel}» به ترتیب بازدهی روز", size=12, color=self.TXT, weight=ft.FontWeight.BOLD))
+        for i, s in enumerate(ranked[:30]):
+            cc = self.chg(s, "1d") or 0
+            out.append(ft.Container(padding=8, border_radius=10, bgcolor=self.SURF, border=ft.Border.all(1, self.LINE),
+                                    on_click=lambda e, s=s: (S.update(tab=4, q2=s["sym"], grp=None, sel=s["sym"]), self.render()),
+                                    content=ft.Row(rtl=True, spacing=6, controls=[
+                                        ft.Text(self.fa(i + 1), size=10, color=self.TXT2, width=22),
+                                        ft.Column(expand=True, spacing=0, controls=[
+                                            ft.Text(s["sym"], size=11, color=self.TXT, weight=ft.FontWeight.BOLD),
+                                            ft.Text(s["name"], size=8, color=self.TXT2, max_lines=1)]),
+                                        ft.Text(self.money(s["price"]), size=10, color=self.TXT),
+                                        self.chip(("▲" if cc >= 0 else "▼") + self.dec(abs(cc), 2) + "٪",
+                                                  self.GREEN if cc >= 0 else self.RED)])))
+        out.append(ft.Text("بازدهی روز از دادهٔ دیده‌بان است؛ در حالت نمونه/مرجع برخی اعداد برآوردی هستند.", size=8, color=self.TXT2))
+        return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+
+    # ================= گزارش تولید و فروش (پلاتینیوم) =================
+    def prodsale_view(self):
+        S = self.S
+        caps = S.get("caps") or {}
+        out = [self.sec_title("گزارش تولید و فروش")]
+        if not caps.get("reports"):
+            out.append(ft.Container(padding=14, border_radius=14, bgcolor=self.SURF,
+                                    border=ft.Border.all(1, self.op(0.4, self.ORANGE)),
+                                    content=ft.Text("🔒 گزارش تولید و فروش مخصوص پلن پلاتینیوم است.", size=12, color=self.ORANGE)))
+            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+        out.append(ft.Text("گزارش‌های ماهانهٔ تولید و فروش از اطلاعیه‌های کدال (TSETMC) خوانده می‌شود. "
+                           "ابتدا نماد را انتخاب کنید.", size=9, color=self.TXT2))
+        cands = [s for s in S["stocks"] if s.get("code")]
+        if not cands:
+            out.append(ft.Text("برای دریافت گزارش، دادهٔ زندهٔ TSETMC لازم است تا کد کدال نمادها مشخص شود. "
+                               "از تب بازار «به‌روزرسانی» یا از منو «واردات داده» را بزنید.", size=10, color=self.TXT2))
+            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+        prio = ["فولاد", "فملی", "خودرو", "فارس", "نوری", "شتران", "وبملت", "کگل", "کچاد", "شپنا", "ذوب", "تاپیکو"]
+        order = sorted(cands, key=lambda s: (prio.index(s["sym"]) if s["sym"] in prio else 99))
+        sel = S.get("ps_sym") if any(s["sym"] == S.get("ps_sym") for s in cands) else order[0]["sym"]
+        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
+            self.pill(s["sym"], s["sym"] == sel, self.GOLD, lambda e, s=s: (S.update(ps_sym=s["sym"]), self.render()))
+            for s in order[:18]]))
+        st = next(s for s in cands if s["sym"] == sel)
+        notices = S["codal"].get(sel)
+        if notices is None:
+            if sel not in S["codal_busy"]:
+                self.load_codal(sel, st["code"])
+            out.append(ft.Row(alignment=ft.MainAxisAlignment.CENTER, controls=[ft.ProgressRing(width=24, height=24)]))
+            out.append(ft.Text(f"در حال دریافت اطلاعیه‌های کدال برای {sel}…", size=10, color=self.TXT2))
+            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+        if not notices:
+            out.append(ft.Text(f"اطلاعیه‌ای برای {sel} دریافت نشد (کدال در دسترس نیست یا نماد اطلاعیه ندارد).", size=10, color=self.TXT2))
+            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+        keys = ("تولید", "فروش", "عملکرد ماهانه", "فروش محصولات", "درآمد", "مقدار", "نرخ")
+        prod = [n for n in notices if any(k in (n.get("title") or "") for k in keys)]
+        if prod:
+            out.append(ft.Text(f"گزارش‌های تولید و فروش {sel} ({self.fa(len(prod))} مورد)", size=12, color=self.GOLD, weight=ft.FontWeight.BOLD))
+            for n in prod[:12]:
+                out.append(ft.Container(padding=8, border_radius=10, bgcolor=self.SURF,
+                                        border=ft.Border.all(1, self.op(0.35, self.GOLD)),
+                                        content=ft.Column(spacing=2, controls=[
+                                            ft.Text(n.get("title") or "—", size=10, color=self.TXT, weight=ft.FontWeight.BOLD),
+                                            ft.Row(rtl=True, spacing=6, controls=[
+                                                self.chip("عملکرد ماهانه", self.GOLD),
+                                                ft.Text(f"تاریخ: {self.fa(n.get('date', '') or '—')}", size=8, color=self.TXT2, expand=True)]),
+                                            ft.Text((n.get("link") or "")[:120], size=8, color=self.TXT2) if n.get("link") else ft.Container()])))
+        else:
+            out.append(ft.Text(f"در اطلاعیه‌های اخیر {sel} موردی با عنوان تولید/فروش/عملکرد ماهانه پیدا نشد.", size=10, color=self.TXT2))
+        out.append(ft.Text("شفاف: در این نسخه عنوان، تاریخ و لینک اطلاعیه‌های تولید و فروش کدال فهرست می‌شود. "
+                           "جدول عددی ماهانه (مقدار تولید، مقدار فروش، نرخ فروش و مقایسهٔ سالانه) "
+                           "از فایل‌های کدال تجزیه نشده است.", size=8, color=self.TXT2))
         return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
 
     # ================= تست اتصال =================

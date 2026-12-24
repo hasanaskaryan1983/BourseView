@@ -1,4 +1,5 @@
 {
+  "default_plan": "platinum",
   "trial_days": 3,
   "trial_plan": "gold",
   "plans": {
@@ -6,12 +7,12 @@
       "name": "پایه",
       "price_month": 0,
       "price_year": 0,
-      "lists": 2,
-      "symbols": 20,
-      "alerts": 3,
-      "multichart": 1,
-      "replay": 100,
-      "save_analyses": 5,
+      "lists": 1,
+      "symbols": 5,
+      "alerts": 2,
+      "multichart": 0,
+      "replay": 30,
+      "save_analyses": 0,
       "intraday": false,
       "adjust": false,
       "fundamental": false,
@@ -26,15 +27,15 @@
     },
     "silver": {
       "name": "نقره‌ای",
-      "price_month": 430000,
+      "price_month": 329000,
       "price_year": 5199000,
       "lists": 5,
-      "symbols": 50,
+      "symbols": 25,
       "alerts": 10,
       "multichart": 2,
-      "replay": 300,
-      "save_analyses": 100,
-      "intraday": true,
+      "replay": 1000,
+      "save_analyses": 14000,
+      "intraday": false,
       "adjust": true,
       "fundamental": false,
       "gold": false,
@@ -48,7 +49,7 @@
     },
     "gold": {
       "name": "طلایی",
-      "price_month": 570000,
+      "price_month": 439000,
       "price_year": 6799000,
       "lists": 10,
       "symbols": 100,
@@ -70,7 +71,7 @@
     },
     "platinum": {
       "name": "پلاتینیوم",
-      "price_month": 2535000,
+      "price_month": 1950000,
       "price_year": 29990000,
       "lists": 20,
       "symbols": 300,
@@ -92,7 +93,7 @@
     }
   },
   "addons": {
-    "gold": {"name": "بازار طلا و نقره", "price_month": 446000, "price_year": 3799000},
+    "gold": {"name": "بازار طلا و نقره", "price_month": 199000, "price_year": 3799000},
     "options": {"name": "بازار اختیار معامله", "price_month": 872000, "price_year": 7599000}
   }
 }
