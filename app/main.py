@@ -274,6 +274,7 @@ S=dict(tab=0,cat="بورس",q2="",grp=None,sel=None,add=False,imp=False,toast=No
        histp={},ph={},wl_new=False,wl_edit=False,wl_add=False,chooser=None,
        wl_q="",edit_name=None,pins=set(),lorder=[],notes={})
 S["price"]=0
+S["mtf"]="1d"
 S.update(plan_key="platinum",first_seen=None,caps=None,coins={},usd_irt=0,hb=set())
 SORTS=[("ins","ترتیب افزودن"),("chg","تغییر٪"),("vol","حجم×"),("flow","پول"),("week","پول هفته")]
 FPREDS=[
@@ -679,6 +680,7 @@ async def main(page: ft.Page):
             if XC is not None:
                 coins, rate = XC.fetch_coins()
                 S["coins"]=coins; S["usd_irt"]=rate
+                S["order_rev"]=S.get("order_rev",0)+1
                 S["crypto"]={c["name"]:(c["usd"], c["pct"]) for c in coins.values()}
                 render(); return
             if TS is None: return
@@ -691,28 +693,50 @@ async def main(page: ft.Page):
             try:
                 coins, rate = XC.fetch_coins(force=True)
                 S["coins"]=coins; S["usd_irt"]=rate
+                S["order_rev"]=S.get("order_rev",0)+1
                 S["crypto"]={c["name"]:(c["usd"], c["pct"]) for c in coins.values()}
                 render()
             except Exception: pass
         threading.Thread(target=_w,daemon=True).start()
     def hist_job():
-        if TS is None: return
-        pairs=[(s["sym"],s.get("code","")) for s in S["stocks"] if s.get("code")]
-        if not pairs: return
+        if TS is None or S.get("hjob"): return
+        S["hjob"]=True
         def prog(n,tot):
             S["phn"]=n
             try: render()
             except Exception: pass
-        try:
-            S["ph"]=TS.fetch_histories(pairs,on_progress=prog)
-            S["phn"]=len(S["ph"])
+        def finish():
             for st in S["stocks"]:
-                h=S["ph"].get(st["sym"])
+                h=(S.get("ph") or {}).get(st["sym"])
                 if h:
                     vs=[q[2] for q in h[-30:] if q[2]>0]
                     if vs: st["avg"]=round(sum(vs)/len(vs)/1e6,2)
-            render()
+            S["order_rev"]=S.get("order_rev",0)+1
+            try: render()
+            except Exception: pass
+        try:
+            ph=S.setdefault("ph",{})
+            prio=set()
+            for _L in S["lists"].values(): prio.update(_L)
+            _cs=(S.get("chart") or {}).get("sym")
+            if _cs: prio.add(_cs)
+            top=sorted([s for s in S["stocks"] if s.get("code") and s.get("price")],
+                       key=lambda x:(x.get("value_b") or 0),reverse=True)[:60]
+            pr=prio|{x["sym"] for x in top}
+            allp=[(s["sym"],s.get("code","")) for s in S["stocks"]
+                  if s.get("code") and s["sym"] not in ph]
+            allp.sort(key=lambda p2:0 if p2[0] in pr else 1)
+            if not allp: return
+            # دستهٔ اول: نمادهای مهم (دیده‌بان، نمودار و ۶۰ نماد پرحجم) سریع آماده می‌شود
+            S["ph"].update(TS.fetch_histories(allp[:90],workers=4))
+            finish()
+            rest=allp[90:]
+            if rest:
+                S["ph"].update(TS.fetch_histories(rest,workers=3,on_progress=prog))
+                finish()
         except Exception: pass
+        finally:
+            S["hjob"]=False
     def parse_imp():
         t=imp.value or ""
         rows=TS._rows(t) if TS else []
@@ -767,6 +791,7 @@ async def main(page: ft.Page):
                                 S["stocks"].append(st2)
                                 GRP[r["sym"]]=r.get("sector") or grp_by_name(r["name"])
                     except Exception: pass
+                    S["order_rev"]=S.get("order_rev",0)+1
                     S["pkbusy"]=False
                     try: render()
                     except Exception: pass
@@ -1093,7 +1118,7 @@ async def main(page: ft.Page):
             ft.Text(val,size=16,color=TXT,weight=ft.FontWeight.BOLD,expand=True),chcol])
         return ft.Container(padding=12,border_radius=16,bgcolor=SURF,
             border=ft.Border.all(1,LINE),content=ft.Column(spacing=6,controls=[
-            trow,vrow,linespark(seed,320,54,c),
+            trow,vrow,
             ft.Text(f"{now_t()} | {fa(datetime.now(TZT).strftime('%Y/%m/%d'))}",size=9,color=op(0.6,TXT2))]))
     def panel_item(i,fmt,fcol):
         bar=ft.Container(height=5,border_radius=3,bgcolor=op(0.12,W),
@@ -1131,21 +1156,6 @@ async def main(page: ft.Page):
         if S["cat"] not in ("بورس","فرابورس"):
             mkt_lv.controls=out
             return
-        look=[s for s in S["stocks"] if s["price"] and is_main(s) and s["sym"] in
-              ("خودرو","فولاد","شپنا","وبملت","فارس","نوری","سامان","کی بی سی")]
-        out.append(sec_title("نگاهی به بازار"))
-        lcards=[]
-        for s in look:
-            cc=chg(s,"1d")
-            lcards.append(ft.Container(width=200,padding=10,border_radius=14,bgcolor=SURF,
-                border=ft.Border.all(1,LINE),content=ft.Column(spacing=4,controls=[
-                ft.Row(rtl=True,controls=[ft.Icon(_ic("SHOW_CHART"),size=14,color=BLUE),
-                    ft.Text(s["sym"],size=12,color=TXT,weight=ft.FontWeight.BOLD,expand=True)]),
-                ft.Row(rtl=True,controls=[
-                    ft.Text(dec(cc,2)+"٪",size=11,color=GREEN if cc>=0 else RED),
-                    ft.Text(money(s["price"]),size=11,color=TXT,expand=True)]),
-                linespark(s["sym"]+"look",180,40,cc)])))
-        out.append(ft.Row(spacing=10,scroll=ft.ScrollMode.AUTO,rtl=True,controls=lcards))
         out.append(sec_title("ترین‌های بازار سهام"))
         st=[x for x in S["stocks"] if x["price"] and is_main(x)
               and "صندوق" not in (x.get("sector") or "")
@@ -1248,6 +1258,7 @@ async def main(page: ft.Page):
                             S["stocks"].append(st)
                             GRP[r["sym"]]=r.get("sector") or grp_by_name(r["name"])
                 except Exception: pass
+                S["order_rev"]=S.get("order_rev",0)+1
                 S["sbusy"]=False
                 try: render()
                 except Exception: pass
@@ -1449,6 +1460,53 @@ async def main(page: ft.Page):
                 pill("همگام‌سازی داده 📥",S["imp"],BLUE,lambda e:(S.update(imp=not S["imp"]),render())),
                 pill("صحت‌سنجی مرجع",bool(S.get("audit")),GREEN,lambda e:(S.update(audit=not S.get("audit")),render())),
                 pill("🔄 به‌روزرسانی",False,ORANGE,refresh)])])
+    _tc={}
+    def _sig(tab):
+        caps=(S.get("caps") or {}).get("key")
+        base=[tab,S.get("order_rev"),S.get("sel"),repr(S.get("lists")),repr(S.get("lorder")),
+              repr(S.get("pins")),caps,S.get("src"),S.get("fetching"),S.get("srcerr"),
+              S.get("live"),S.get("chooser"),S.get("mtf"),S.get("audit"),len(S["stocks"])]
+        if tab==0:
+            base+=[S.get("cat"),S.get("map_on"),S.get("map_layer"),len(S.get("ph") or {})]
+        elif tab==1:
+            base+=[repr(S.get("chart")),len(S.get("ph") or {}),len(S.get("adjust_ev") or {}),
+                   repr(S.get("recent"))]
+        elif tab==2:
+            g=S.get("gold") or {}
+            base+=[g.get("_ts"),S.get("gold_busy"),S.get("gold_err"),repr(S.get("gold_scn")),
+                   repr(S.get("gold_form")),S.get("gold_fund_mode"),S.get("pg_rev"),id(g)]
+        elif tab==3:
+            base+=[S.get("news_busy"),S.get("news_err"),len(S.get("news") or []),
+                   S.get("news_ts"),S.get("news_mode")]
+        elif tab==4:
+            base+=[S.get("q2"),S.get("grp"),repr(S.get("recent")),S.get("pkbusy")]
+        elif tab==5:
+            base+=[S.get("lactive"),S.get("sort"),S.get("desc"),S.get("wl_new"),S.get("wl_edit"),
+                   S.get("wl_add"),S.get("wl_q"),S.get("edit_name"),S.get("pkbusy"),
+                   S.get("pa_sym"),S.get("pa_op"),S.get("pa_auto"),repr(S.get("notes"))]
+        elif tab==6:
+            base+=[repr(S.get("filters")),S.get("price"),S.get("fvol"),repr(S.get("fconds")),
+                   S.get("fcomb"),S.get("ff"),S.get("fo"),S.get("fv"),S.get("f_ind"),
+                   repr(S.get("saved_filters"))]
+        elif tab==7:
+            base+=[repr(S.get("pf_form")),S.get("pf_sym"),S.get("pf_rev")]
+        elif tab==8:
+            base+=[repr(S.get("rules")),len(S["alerts"]),repr(S.get("notify_open")),
+                   repr(S.get("notify"))]
+        elif tab==9:
+            base+=[S.get("plan_open"),S.get("diag_open"),S.get("imp"),S.get("diag_busy"),
+                   repr(S.get("diag_res"))]
+        elif tab==10:
+            base+=[S.get("opt_busy"),id(S.get("opt")),S.get("opt_ua"),S.get("opt_exp"),
+                   S.get("opt_err")]
+        elif tab==11:
+            base+=[id(S.get("coins")),S.get("coin_sel"),S.get("coin_rial"),
+                   repr(S.get("coin_hist"))[:3000],S.get("usd_irt")]
+        elif tab==12:
+            base+=[S.get("ind_sel")]
+        elif tab==13:
+            base+=[S.get("ps_sym"),repr(S.get("codal")),repr(S.get("codal_busy"))]
+        return hash(tuple(str(x) for x in base))
     def _render():
         sync_order()
         ms,mc=market()
@@ -1490,51 +1548,26 @@ async def main(page: ft.Page):
         fb=[]
         if S["imp"]: fb.append(imp_form)
         if adv:
-            _ps=adv.plan_sheet()
-            if _ps.visible: fb.append(_ps)
-            _dg=adv.diag_sheet()
-            if _dg.visible: fb.append(_dg)
+            if S.get("plan_open"):
+                _ps=adv.plan_sheet()
+                if _ps.visible: fb.append(_ps)
+            if S.get("diag_open"):
+                _dg=adv.diag_sheet()
+                if _dg.visible: fb.append(_dg)
         forms_box.visible=bool(fb)
         forms_box.controls=fb
         if S["wl_new"]:
             e2=name_err((nc_tf.value or "").strip())
             nc_err.value=e2 or ""; nc_err.visible=bool(e2)
-        market_build(); search_build(); filter_build(); alert_build()
-        def hcell(label,key):
-            act=S["sort"]==key
-            return ft.Container(padding=4,
-                on_click=lambda e,key=key:(S.update(
-                    sort=key,desc=(not S["desc"]) if act else True),render()),
-                content=ft.Row(spacing=3,controls=[
-                    ft.Text(label,size=10,color=TXT if act else TXT2,
-                            weight=ft.FontWeight.BOLD),
-                    ft.Text("▼" if (act and S["desc"]) else ("▲" if act else ""),
-                            size=8,color=ORANGE)]))
-        hdr=ft.Container(padding=10,bgcolor=op(0.06,W),border=BB,
-            content=ft.Row(rtl=True,controls=[
-                ft.Text("نماد",size=10,color=TXT2,weight=ft.FontWeight.BOLD),
-                hcell("حجم","vol"),
-                hcell("آخرین / پایانی","chg"),
-                ft.Text("عرضه/تقاضا",size=10,color=TXT2)]))
-        wrows=[watch_row(s) for s in wl_filtered()]
-        wstat=ft.Text(f"لیست فعال: {S['lactive']} • {fa(len(wrows))} نماد",
-                      size=10,color=TXT2)
-        watch_lv.controls=[hdr]+wrows if wrows else [hdr,ft.Container(
-            padding=24,border_radius=16,bgcolor=SURF,border=ft.Border.all(1,LINE),
-            content=ft.Column(spacing=8,horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[ft.Text("این لیست خالی است",size=13,color=TXT2),
-                      ft.Text("از جستجو/گروه‌ها یا «＋ نماد» اضافه کن",size=11,color=TXT2)]))]
-        pb=[(s.get("buy_pc") or s["power"]*40000) for s in wl_filtered() if s["price"]]
-        power=ft.Container(padding=10,border_radius=12,bgcolor=SURF,
-            border=ft.Border.all(1,LINE),content=ft.Row(rtl=True,controls=[
-            ft.Text("قدرت خرید",size=11,color=TXT2,expand=True),
-            ft.Text(money(sum(pb)/len(pb))+" ریال" if pb else "—",size=12,
-                    color=GREEN,weight=ft.FontWeight.BOLD)]))
-        if S["audit"]:
+        _tab=S["tab"]; _sgv=_sig(_tab); _hit=_tc.get(_tab)
+        if _hit and _hit[0]==_sgv and not S["audit"]:
+            scr=_hit[1]
+        elif S["audit"]:
             scr=ft.ListView(expand=True,spacing=8,padding=ft.Padding(8,8,8,6),controls=[
                 ft.Row(rtl=True,controls=[pill("→ بازگشت",False,TXT2,lambda e:(S.update(audit=False),render()))]),
                 audit_panel()])
-        elif S["tab"]==0:
+        elif _tab==0:
+            market_build()
             scr=ft.Column(expand=True,spacing=8,controls=[tools_row,
                 adv.map_bar() if adv else ft.Container(),
                 adv.map_view() if (adv and S.get("map_on")) else mkt_lv])
@@ -1544,7 +1577,8 @@ async def main(page: ft.Page):
             scr=ft.Column(expand=True,spacing=8,controls=[adv.gold_tab()])
         elif S["tab"]==3:
             scr=ft.Column(expand=True,spacing=8,controls=[adv.news_view()])
-        elif S["tab"]==4:
+        elif _tab==4:
+            search_build()
             has_res=bool(S["q2"].strip()) or bool(S["grp"])
             scr=ft.Column(expand=True,spacing=8,controls=[
                 ft.Container(padding=10,border_radius=999,bgcolor=SURF,
@@ -1556,8 +1590,30 @@ async def main(page: ft.Page):
                                search2.__setattr__("value",""),render())),
                     sec_title(f"نتایج: {S['grp'] or S['q2']}"),search_lv] if has_res else
                    [recent_row,sec_title("صنایع منتخب"),ind_grid]))
-        elif S["tab"]==5:
+        elif _tab==5:
             sync_order()
+            def hcell(label,key):
+                act=S["sort"]==key
+                return ft.Container(padding=4,
+                    on_click=lambda e,key=key:(S.update(
+                        sort=key,desc=(not S["desc"]) if act else True),render()),
+                    content=ft.Row(spacing=3,controls=[
+                        ft.Text(label,size=10,color=TXT if act else TXT2,
+                                weight=ft.FontWeight.BOLD),
+                        ft.Text("▼" if (act and S["desc"]) else ("▲" if act else ""),
+                                size=8,color=ORANGE)]))
+            hdr=ft.Container(padding=10,bgcolor=op(0.06,W),border=BB,
+                content=ft.Row(rtl=True,controls=[
+                    ft.Text("نماد",size=10,color=TXT2,weight=ft.FontWeight.BOLD),
+                    hcell("حجم","vol"),
+                    hcell("آخرین / پایانی","chg"),
+                    ft.Text("عرضه/تقاضا",size=10,color=TXT2)]))
+            pb=[(s.get("buy_pc") or s["power"]*40000) for s in wl_filtered() if s["price"]]
+            power=ft.Container(padding=10,border_radius=12,bgcolor=SURF,
+                border=ft.Border.all(1,LINE),content=ft.Row(rtl=True,controls=[
+                ft.Text("قدرت خرید",size=11,color=TXT2,expand=True),
+                ft.Text(money(sum(pb)/len(pb))+" ریال" if pb else "—",size=12,
+                        color=GREEN,weight=ft.FontWeight.BOLD)]))
             chips=[]
             for nm in S["lorder"]:
                 chips.append(pill(("📌 " if nm in S["pins"] else "")+nm,
@@ -1652,14 +1708,16 @@ async def main(page: ft.Page):
                 ft.Row(rtl=True,vertical_alignment=ft.CrossAxisAlignment.CENTER,controls=[
                     ft.Row(spacing=6,run_spacing=6,wrap=True,expand=True,rtl=True,controls=chips)])]
                 +sheets+[watch_lv,power,footer])
-        elif S["tab"]==6:
+        elif _tab==6:
+            filter_build()
             scr=filter_lv
         elif S["tab"]==7:
             scr=ft.Column(expand=True,spacing=8,controls=[adv.portfolio_view()])
-        elif S["tab"]==8:
+        elif _tab==8:
+            alert_build()
             scr=ft.Column(expand=True,spacing=8,controls=[rules_col,
                 ft.Container(height=1,bgcolor=LINE),alert_lv])
-        elif S["tab"]==9:
+        elif _tab==9:
             scr=ft.ListView(expand=True,spacing=10,padding=ft.Padding(2,2,2,6),controls=[more_view()])
         elif S["tab"] in (10,11,12,13):
             backrow=ft.Row(rtl=True,controls=[pill("→ بازگشت به منو",False,TXT2,
@@ -1671,11 +1729,15 @@ async def main(page: ft.Page):
             else:
                 scr=ft.ListView(expand=True,spacing=8,padding=ft.Padding(2,2,2,6),controls=[backrow]+list(body))
         else:
+            alert_build()
             scr=ft.Column(expand=True,spacing=8,controls=[rules_col,
                 ft.Container(height=1,bgcolor=LINE),alert_lv])
-        if S["chooser"] and S["tab"]!=5:
+        if not (_hit and _hit[0]==_sgv and not S["audit"]):
+            _tc[_tab]=(_sgv,scr)
+        if S["chooser"] and _tab!=5:
             scr=ft.Column(expand=True,spacing=8,controls=[wl_chooser,scr])
-        content.content=scr
+        if content.content is not scr:
+            content.content=scr
         build_nav()
         if S["src"]=="live":
             lt=fa(time.strftime("%H:%M",time.localtime(S["lastf"]))) if S["lastf"] else "—"
@@ -1692,7 +1754,33 @@ async def main(page: ft.Page):
         else:
             toast_box.opacity=0; toast_box.visible=False
         page.update()
-    def render():
+    def ensure_hist(sym):
+        if TS is None: return
+        st=next((x for x in S["stocks"] if x["sym"]==sym),None)
+        if not st or not st.get("code") or (S.get("ph") or {}).get(sym): return
+        busy=S.setdefault("hb",set())
+        if sym in busy: return
+        busy.add(sym)
+        def w():
+            try:
+                h=TS.fetch_history(st["code"])
+                if h:
+                    S.setdefault("ph",{})[sym]=h[-400:]
+                    S["order_rev"]=S.get("order_rev",0)+1
+                    try: TS.PH.write_text(json.dumps(S["ph"],ensure_ascii=False))
+                    except Exception: pass
+                    render()
+            except Exception: pass
+            finally:
+                busy.discard(sym)
+        threading.Thread(target=w,daemon=True).start()
+    _MAIN_THREAD=threading.current_thread()
+    try:
+        _LOOP=asyncio.get_running_loop()
+    except Exception:
+        _LOOP=None
+    _rlk=threading.RLock(); _pending=[False]
+    def _render_safe():
         try:
             _render()
         except Exception as ex:
@@ -1708,27 +1796,26 @@ async def main(page: ft.Page):
                 ft.Text(tb[-1800:],size=9,color=TXT2)])
             try: build_nav()
             except Exception: pass
-            page.update()
-
-    def ensure_hist(sym):
-        if TS is None: return
-        st=next((x for x in S["stocks"] if x["sym"]==sym),None)
-        if not st or not st.get("code") or (S.get("ph") or {}).get(sym): return
-        busy=S.setdefault("hb",set())
-        if sym in busy: return
-        busy.add(sym)
-        def w():
-            try:
-                h=TS.fetch_history(st["code"])
-                if h:
-                    S.setdefault("ph",{})[sym]=h[-400:]
-                    try: TS.PH.write_text(json.dumps(S["ph"],ensure_ascii=False))
-                    except Exception: pass
-                    render()
+            try: page.update()
             except Exception: pass
-            finally:
-                busy.discard(sym)
-        threading.Thread(target=w,daemon=True).start()
+    def _later():
+        with _rlk:
+            if not _pending[0]: return
+            _pending[0]=False
+        _render_safe()
+    def render():
+        if threading.current_thread() is _MAIN_THREAD or _LOOP is None:
+            with _rlk: _pending[0]=False
+            _render_safe()
+            return
+        # از تردهای پس‌زمینه: چند درخواست پشت سر هم به یک رندر تبدیل می‌شود
+        with _rlk:
+            if _pending[0]: return
+            _pending[0]=True
+        try:
+            _LOOP.call_soon_threadsafe(lambda: _LOOP.call_later(0.12,_later))
+        except Exception:
+            _later()
     adv=None
     if ADV:
         try:

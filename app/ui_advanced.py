@@ -933,6 +933,7 @@ class Advanced:
                 self.toast("تعداد و قیمت را درست وارد کن ⚠")
                 return
             DB.gold_add(form.get("asset", "geram18"), form.get("side", "buy"), q, p)
+            S["pg_rev"] = S.get("pg_rev", 0) + 1
             form["qty"] = ""; form["price"] = ""
             self.toast("به سبد طلایی اضافه شد ✅")
 
@@ -1002,7 +1003,9 @@ class Advanced:
                         ' • ' + self.fa(f"{r['qty']:g}") + ' @ ' + self.money(r['price']),
                         size=9, color=self.TXT2, expand=True),
                 ft.Container(content=ft.Icon(self.IC.DELETE_OUTLINE, size=14, color=self.RED), padding=3,
-                             on_click=lambda e, r=r: (DB.gold_delete(r["id"]), self.render()))]))
+                             on_click=lambda e, r=r: (DB.gold_delete(r["id"]),
+                                                      S.__setitem__("pg_rev", S.get("pg_rev", 0) + 1),
+                                                      self.render()))]))
         out.append(ft.Container(padding=8, border_radius=10, bgcolor=self.op(0.03, self.W),
                                 content=ft.Column(spacing=3, controls=recs)))
         return out
@@ -1180,6 +1183,7 @@ class Advanced:
                 self.toast("نماد، تعداد و قیمت لازم است")
                 return
             DB.pf_add(sym, st["name"] if st else sym, pf.get("side", "buy"), q, p)
+            S["pf_rev"] = S.get("pf_rev", 0) + 1
             pf.update(qty="", price="")
             S["pf_sym"] = sym
             self.toast(f"{sym} ثبت شد ✅")
@@ -1269,7 +1273,9 @@ class Advanced:
             recs.append(ft.Row(rtl=True, spacing=6, controls=[
                 ft.Text(_lbl, size=9, color=self.GREEN if r["side"] == "buy" else self.RED, expand=True),
                 ft.Container(content=ft.Icon(self.IC.DELETE_OUTLINE, size=14, color=self.RED), padding=3,
-                             on_click=lambda e, r=r: (DB.pf_delete(r["id"]), self.render()))]))
+                             on_click=lambda e, r=r: (DB.pf_delete(r["id"]),
+                                                      S.__setitem__("pf_rev", S.get("pf_rev", 0) + 1),
+                                                      self.render()))]))
         out.append(ft.Container(padding=8, border_radius=10, bgcolor=self.op(0.03, self.W),
                                 content=ft.Column(spacing=3, controls=recs)))
         return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)

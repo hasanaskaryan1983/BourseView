@@ -548,6 +548,7 @@ class ChartView:
                     self.toast(f"سقف ذخیرهٔ تحلیل در این پلن {self.fa(max_save)} است ⚠")
                     return
                 DB.save_analysis(nm, sym, tf, adjust, ch.get("inds", []), ch.get("drawings", []))
+                self.S["order_rev"] = self.S.get("order_rev", 0) + 1
                 ch["name"] = ""
                 self.toast("تحلیل ذخیره شد 💾")
             except Exception as ex:
@@ -563,7 +564,9 @@ class ChartView:
                     ft.Text(f"{a['name']} • {a['symbol']} • {a['tf']}", size=10, color=self.TXT, expand=True),
                     self.pill("بازکردن", False, self.BLUE, lambda e, a=a: self._load_analysis(a)),
                     ft.Container(content=ft.Icon(self.IC.DELETE_OUTLINE, size=15, color=self.RED), padding=4,
-                                 on_click=lambda e, a=a: (DB.delete_analysis(a["id"]), self.render()))]))
+                                 on_click=lambda e, a=a: (DB.delete_analysis(a["id"]),
+                                                           self.S.__setitem__("order_rev", self.S.get("order_rev", 0) + 1),
+                                                           self.render()))]))
             out.append(ft.Container(padding=10, border_radius=12, bgcolor=self.SURF,
                                     border=ft.Border.all(1, self.LINE),
                                     content=ft.Column(spacing=6, controls=[
