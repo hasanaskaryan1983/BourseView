@@ -326,6 +326,9 @@ async def main(page: ft.Page):
     page.title="BourseView"; page.bgcolor=BG; page.padding=0
     page.theme_mode=ft.ThemeMode.DARK
     try:
+        page.fonts={"Vazir":"fonts/Vazirmatn-Regular.ttf"}
+    except Exception: pass
+    try:
         page.theme=ft.Theme(font_family="Vazir",scrollbar_theme=ft.ScrollbarTheme(
             thickness=5,radius=8,thumb_color=op(0.4,ORANGE),track_color=op(0.05,W)))
     except Exception: pass
@@ -1734,4 +1737,4 @@ async def main(page: ft.Page):
     threading.Thread(target=_retry_loop,daemon=True).start()
     render()
 ft.run(main, view=ft.AppView.WEB_BROWSER, host=os.environ.get("BV_HOST", "0.0.0.0"),
-       port=int(os.environ.get("BV_PORT", "8550")))
+       port=int(os.environ.get("BV_PORT", "8550")), no_cdn=True)
