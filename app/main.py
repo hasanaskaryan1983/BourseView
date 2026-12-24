@@ -1,5 +1,5 @@
 # BourseView v4 — کامل: بازار | جستجو | واچ لیست | فیلتر | هشدار
-import json, os, random, threading, time
+import asyncio, json, os, random, threading, time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import flet as ft
@@ -339,11 +339,21 @@ async def main(page: ft.Page):
     except Exception:
         pass
 
+    _sp_ok=True
     async def _pget(k):
+        nonlocal _sp_ok
+        if not _sp_ok: return None
         try:
-            return await _sp.get("bv_"+k)
+            return await asyncio.wait_for(_sp.get("bv_"+k),2.5)
         except Exception:
+            _sp_ok=False
             return None
+    async def _pset(k,v):
+        if not _sp_ok: return
+        try:
+            await asyncio.wait_for(_sp.set("bv_"+k,v),2.5)
+        except Exception:
+            pass
 
     def _jget(raw, default):
         try:
@@ -376,13 +386,11 @@ async def main(page: ft.Page):
         if not await _pget("platinum_on"):
             # این نسخه کپی کامل پلن پلاتینیوم است؛ یک بار همه را به پلاتینیوم ارتقا می‌دهیم
             S["plan_key"]="platinum"
-            try:
-                await _sp.set("bv_platinum_on","1"); await _sp.set("bv_plan","platinum")
-            except Exception: pass
+            await _pset("platinum_on","1"); await _pset("plan","platinum")
         _fs=await _pget("first_seen")
         if _fs is None:
             S["first_seen"]=datetime.now(timezone.utc).isoformat()
-            await _sp.set("bv_first_seen", S["first_seen"])
+            await _pset("first_seen", S["first_seen"])
         else:
             S["first_seen"]=_fs or None
         S["caps"]=PL.effective(S["plan_key"],None)
@@ -399,7 +407,7 @@ async def main(page: ft.Page):
                   json.dumps(S.get("saved_filters") or [], ensure_ascii=False),
                   json.dumps(S.get("notify") or {}, ensure_ascii=False))
             for k,v in zip(("favs","recent","rules","lists","palerts","meta","plan","first_seen","saved_filters","notify"), vals):
-                await _sp.set("bv_"+k, v)
+                await _pset(k, v)
         except Exception: pass
 
     def persist():
