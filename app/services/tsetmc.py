@@ -24,10 +24,34 @@ def _main_ok(sym):
     return (_fa_ok(sym)
             and not any(ch.isdigit() or (ch.isascii() and ch.isalpha()) for ch in sym)
             and not sym.endswith("ح"))
-def _get(url, timeout=25):
-    with httpx.Client(headers=HDR, timeout=timeout,
-                      follow_redirects=True, verify=False) as c:
-        r = c.get(url); r.raise_for_status(); return r.json()
+import threading as _th
+_RL_LOCK = _th.Lock()
+_RL_LAST = [0.0]
+RL_MIN_INTERVAL = 0.12  # فاصلهٔ حداقل بین درخواست‌ها (rate-limit دوستانه)
+
+
+def _get(url, timeout=25, retries=2, backoff=0.8):
+    """GET با محدودکنندهٔ نرخ و تلاش مجدد (backoff) برای 429/5xx/خطای شبکه."""
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            with _RL_LOCK:
+                wait = RL_MIN_INTERVAL - (time.time() - _RL_LAST[0])
+                if wait > 0:
+                    time.sleep(wait)
+                _RL_LAST[0] = time.time()
+            with httpx.Client(headers=HDR, timeout=timeout,
+                              follow_redirects=True, verify=False) as c:
+                r = c.get(url)
+                if r.status_code in (429, 500, 502, 503, 504):
+                    r.raise_for_status()
+                r.raise_for_status()
+                return r.json()
+        except Exception as e:
+            last = e
+            if attempt < retries:
+                time.sleep(backoff * (2 ** attempt))
+    raise last
 def fetch_clienttype(timeout=25):
     d = _get(CDN + "/ClientType/GetClientTypeAll", timeout)
     items = d.get("clientTypeAllDto") or d.get("clientTypeAll") or []
@@ -54,7 +78,7 @@ def fetch_market(timeout=25):
             close = _num(it.get("pClosing")); last = _num(it.get("pDrCotVal")) or close
             yest = _num(it.get("priceYesterday")) or close
             if close <= 0: continue
-            vol = _num(it.get("qTotTran5J")); val = _num(it.get("zTotTran"))
+            vol = _num(it.get("qTotTran5J")); val = _num(it.get("qTotCap"))
             pmax = _num(it.get("pMax") or it.get("priceMax"))
             pmin = _num(it.get("pMin") or it.get("priceMin"))
             q = "buy" if (pmax and last >= pmax) else ("sell" if (pmin and last <= pmin) else None)
@@ -65,7 +89,12 @@ def fetch_market(timeout=25):
                 vol=round(vol/1e6, 2), value_b=round(val/1e9, 2),
                 sector=(it.get("lSecVal") or "").strip(),
                 code=str(it.get("insCode") or ""), q=q,
-                shares=_num(it.get("qTotCap"))))
+                trades=_num(it.get("zTotTran")),
+                mflow=_num(it.get("flow")), yval=_num(it.get("yVal")),
+                nav=_num(it.get("pRedTran")), oi=_num(it.get("buyOP")),
+                eps=_num(it.get("eps")), pe=_num(it.get("pe")),
+                base_vol=_num(it.get("baseVol")),
+                open=_num(it.get("priceFirst")), high=pmax, low=pmin))
         if len(rows) >= 50:
             try:
                 ct = fetch_clienttype(timeout)
@@ -98,27 +127,50 @@ def fetch_market(timeout=25):
                 diag.append(f"old ERR {type(e).__name__}")
     DIAG.write_text("\n".join(diag), encoding="utf-8")
     raise RuntimeError("no valid data — data/diag.txt")
+def _split_old_history(text):
+    """پارس CSV قدیمی TSETMC (InstTradeHistory): ستون‌ها:
+    date,pmax,pmin,pc,pl,pf,py,tval,tvol,tno — جداکنندهٔ ردیف ';' و ستون '@' (یا ',')."""
+    out = []
+    for row in (text or "").replace("\r", "").split(";"):
+        f = row.split("@" if "@" in row else ",")
+        if len(f) < 7:
+            continue
+        de = f[0].strip()
+        hi, lo, cl, last, op = _num(f[1]), _num(f[2]), _num(f[3]), _num(f[4]), _num(f[5])
+        if not (len(de) == 8 and 1 <= cl <= 10_000_000):
+            continue
+        vo = _num(f[8]) if len(f) > 8 else 0
+        val = _num(f[7]) if len(f) > 7 else 0
+        tr = _num(f[9]) if len(f) > 9 else 0
+        out.append([de, cl, vo, op or cl, hi or max(op, cl), lo or min(op, cl), last or cl, val, tr])
+    return out
+
+
 def fetch_history(code, count=400, timeout=20):
+    """تاریخچهٔ روزانه با OHLC.
+    ردیف: [date, close, vol, open, high, low, last, value, trades]
+    (سه ستون اول برای سازگاری با نسخهٔ قبل حفظ شده است)"""
     out = []
     try:
         d = _get(CDN + f"/ClosingPrice/GetClosingPriceDailyList/{code}/{count}", timeout)
         for it in (d.get("closingPriceDaily") or []):
             de = str(it.get("dEven") or ""); cl = _num(it.get("pClosing"))
             vo = _num(it.get("qTotTran5J"))
-            if len(de) == 8 and 1 <= cl <= 10_000_000 and vo >= 0: out.append([de, cl, vo])
+            if not (len(de) == 8 and 1 <= cl <= 10_000_000 and vo >= 0):
+                continue
+            op = _num(it.get("priceFirst")) or cl
+            hi = _num(it.get("priceMax")) or max(op, cl)
+            lo = _num(it.get("priceMin")) or min(op, cl)
+            out.append([de, cl, vo, op, hi, lo, _num(it.get("pDrCotVal")) or cl,
+                        _num(it.get("qTotCap")), _num(it.get("zTotTran"))])
     except Exception:
         try:
             with httpx.Client(headers=HDR, timeout=timeout,
                               follow_redirects=True, verify=False) as c:
                 r = c.get("https://old.tsetmc.com/tsev2/data/InstTradeHistory.aspx"
                           f"?i={code}&Top={count}&A=0")
-            for row in r.text.replace("\r", "").split(";"):
-                f = row.split(",")
-                if len(f) < 6: continue
-                de = f[0].strip()
-                cl = _num(f[4]) or _num(f[3])
-                vo = _num(f[5]) if len(f) > 5 else 0
-                if len(de) == 8 and 1 <= cl <= 10_000_000: out.append([de, cl, vo])
+            for row in _split_old_history(r.text):
+                out.append(row)
         except Exception:
             pass
     ded = {}
@@ -159,6 +211,153 @@ def fetch_search(q, timeout=15):
                         code=str(i.get("insCode") or ""),
                         sector=(i.get("lSecVal") or "").strip()))
     return out
+def fetch_adjustments(code, timeout=20):
+    """رویدادهای تعدیل: GetPriceAdjustList (سود نقدی/سایر) + GetInstrumentShareChange (افزایش سرمایه).
+    خروجی dict(cash=[...], split=[...], total=[...]) — در خطا خالی برمی‌گردد."""
+    pa, sc = [], []
+    try:
+        d = _get(CDN + f"/ClosingPrice/GetPriceAdjustList/{code}", timeout)
+        pa = d.get("priceAdjust") or []
+    except Exception:
+        pass
+    try:
+        d = _get(CDN + f"/Instrument/GetInstrumentShareChange/{code}", timeout)
+        sc = d.get("instrumentShareChange") or []
+    except Exception:
+        pass
+    try:
+        from . import analytics as AN
+        return AN.merge_adjust_events(pa, sc)
+    except Exception:
+        return dict(cash=[], split=[], total=[])
+
+
+def fetch_price_info(code, timeout=15):
+    """GetClosingPriceInfo: اطلاعات پایه/بنیادی امروز نماد (EPS/PE و …)."""
+    try:
+        d = _get(CDN + f"/ClosingPrice/GetClosingPriceInfo/{code}", timeout)
+        return d.get("closingPriceInfo") or {}
+    except Exception:
+        return {}
+
+
+def fetch_best_limits(code, timeout=15):
+    """عمق بازار ۵ سطحی: dict(bids=[(price,vol,count)], asks=[...])."""
+    out = dict(bids=[], asks=[])
+    try:
+        d = _get(CDN + f"/BestLimits/{code}", timeout)
+        for r in (d.get("bestLimits") or []):
+            try:
+                pd = _num(r.get("pd")); qd = _num(r.get("qd")); zd = _num(r.get("zd"))
+                po = _num(r.get("po")); qo = _num(r.get("qo")); zo = _num(r.get("zo"))
+                if pd > 0 or qd > 0:
+                    out["bids"].append((pd, qd, zd))
+                if po > 0 or qo > 0:
+                    out["asks"].append((po, qo, zo))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def fetch_index_history(code, timeout=20):
+    """تاریخچهٔ روزانهٔ شاخص: [(date, value), ...]"""
+    try:
+        d = _get(CDN + f"/Index/GetIndexB2History/{code}", timeout)
+        rows = d.get("indexB2") or []
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        try:
+            de = str(r.get("dEven") or "")
+            # فیلد واقعی تاریخچهٔ شاخص: xNivInuClMresIbs (قیمت پایانی)
+            v = _num(r.get("xNivInuClMresIbs")) or _num(r.get("xDrNivJIdx004"))
+            if len(de) == 8 and v > 0:
+                out.append((de, v))
+        except Exception:
+            continue
+    out.sort()
+    return out
+
+
+def fetch_option_chain(market=0, timeout=20):
+    """زنجیرهٔ اختیار معامله: هر ردیف = یک جفت کال/پوت.
+    market: 0 هر دو، 1 بورس، 2 فرابورس."""
+    try:
+        d = _get(CDN + f"/Instrument/GetInstrumentOptionMarketWatch/{market}", timeout)
+    except Exception:
+        return []
+    # کلید واقعی CDN: instrumentOptMarketWatch (فهرست) — نام‌های دیگر برای تحمل
+    items = d if isinstance(d, list) else (d.get("instrumentOptMarketWatch") or d.get("optionMarketWatch") or d.get("data") or [])
+    if not items and isinstance(d, dict):
+        items = next((v for v in d.values() if isinstance(v, list)), [])
+    out = []
+    today = time.strftime("%Y%m%d")
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            end = str(it.get("endDate") or "")
+            rem = it.get("remainedDay")
+            if rem is None:
+                try:
+                    from datetime import datetime
+                    rem = max(0, (datetime.strptime(end[:10].replace("-", ""), "%Y%m%d")
+                                  - datetime.strptime(today, "%Y%m%d")).days) if len(end) >= 8 else 0
+                except Exception:
+                    rem = 0
+            out.append(dict(
+                ua=it.get("uaInsCode"), ua_sym=((it.get("lval30_UA") or it.get("lVal30_UA") or "")).strip(),
+                ua_close=_num(it.get("pClosing_UA")), ua_last=_num(it.get("pDrCotVal_UA")) or _num(it.get("pClosing_UA")),
+                ua_prev=_num(it.get("priceYesterday_UA")),
+                strike=_num(it.get("strikePrice")),
+                expiry=end, remained=int(_num(rem)),
+                size=_num(it.get("contractSize")),
+                call=dict(code=it.get("insCode_C"), sym=(it.get("lVal18AFC_C") or "").strip(),
+                          name=(it.get("lVal30_C") or "").strip(), last=_num(it.get("pDrCotVal_C")),
+                          close=_num(it.get("pClosing_C")), prev=_num(it.get("priceYesterday_C")),
+                          vol=_num(it.get("qTotTran5J_C")), trades=_num(it.get("zTotTran_C")),
+                          value=_num(it.get("qTotCap_C")), oi=_num(it.get("oP_C")),
+                          bid=_num(it.get("pMeDem_C")), ask=_num(it.get("pMeOf_C"))),
+                put=dict(code=it.get("insCode_P"), sym=(it.get("lVal18AFC_P") or "").strip(),
+                         name=(it.get("lVal30_P") or "").strip(), last=_num(it.get("pDrCotVal_P")),
+                         close=_num(it.get("pClosing_P")), prev=_num(it.get("priceYesterday_P")),
+                         vol=_num(it.get("qTotTran5J_P")), trades=_num(it.get("zTotTran_P")),
+                         value=_num(it.get("qTotCap_P")), oi=_num(it.get("oP_P")),
+                         bid=_num(it.get("pMeDem_P")), ask=_num(it.get("pMeOf_P")))))
+        except Exception:
+            continue
+    return out
+
+
+def fetch_codal(code, n=50, timeout=20):
+    """اطلاعیه‌های کدال یک نماد از پروکسی TSETMC (GetPreparedDataByInsCode).
+    فیلدها با تحمل کلیدهای مختلف استخراج می‌شوند."""
+    try:
+        d = _get(CDN + f"/Codal/GetPreparedDataByInsCode/{n}/{code}", timeout)
+    except Exception:
+        return []
+    items = None
+    if isinstance(d, dict):
+        for k in ("preparedData", "codal", "data", "items"):
+            if isinstance(d.get(k), list):
+                items = d[k]; break
+    if not isinstance(items, list):
+        return []
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        g = it.get
+        title = g("title") or g("lVal30") or g("reportTitle") or g("subject") or g("descriptions") or ""
+        date = g("dEven") or g("date") or g("publishDate") or g("sentDate") or g("receiveDate") or ""
+        link = g("link") or g("url") or g("attachmentUrl") or g("pdfLink") or g("attachment") or g("fileUrl") or ""
+        out.append(dict(title=str(title).strip(), date=str(date).strip(), link=str(link).strip()))
+    return out
+
+
 def fetch_crypto(timeout=15):
     out = {}
     try:
@@ -251,3 +450,105 @@ def cached():
         return d.get("rows") or [], d.get("ts", 0)
     except Exception:
         return [], 0
+
+
+def selfcheck(timeout=8):
+    """تست زندهٔ همهٔ مسیرهای داده. خروجی: list[dict(name, ok, ms, info)].
+    گزارش در data/diag_report.txt ذخیره می‌شود. برای اجرا روی گوشی/شبکهٔ ایران."""
+    OWN = "46348559193224090"  # خودرو
+    def t(name, fn):
+        t0 = time.time(); ok, info = False, ""
+        try:
+            info = str(fn())[:110]; ok = not info.startswith("ERR")
+        except Exception as e:
+            info = "ERR " + type(e).__name__ + ": " + str(e)[:80]
+        return dict(name=name, ok=ok, ms=int((time.time() - t0) * 1000), info=info)
+    def cdn(path):
+        with httpx.Client(headers=HDR, timeout=timeout, follow_redirects=True, verify=False) as c:
+            r = c.get(CDN + path); r.raise_for_status(); return r
+    def old(url):
+        with httpx.Client(headers=HDR, timeout=timeout, follow_redirects=True, verify=False) as c:
+            r = c.get(url); r.raise_for_status(); return r
+    def mk_watch():
+        d = cdn("/ClosingPrice/GetMarketWatch?market=0&withBestLimits=false&hEven=0&RefID=0").json()
+        n = len(d.get("marketwatch") or [])
+        if n < 50: return f"ERR فقط {n} ردیف"
+        return f"{n} نماد"
+    def c_type():
+        d = cdn("/ClientType/GetClientTypeAll").json()
+        return f"{len(d.get('clientTypeAllDto') or [])} ردیف"
+    def hist():
+        d = cdn(f"/ClosingPrice/GetClosingPriceDailyList/{OWN}/5").json()
+        n = len(d.get("closingPriceDaily") or [])
+        if n == 0: return "ERR خالی"
+        return f"{n} کندل"
+    def adj():
+        d = cdn(f"/ClosingPrice/GetPriceAdjustList/{OWN}").json()
+        return f"{len(d.get('priceAdjust') or [])} رویداد تعدیل"
+    def info():
+        d = cdn(f"/ClosingPrice/GetClosingPriceInfo/{OWN}").json()
+        i = d.get("closingPriceInfo") or {}
+        if not i: return "ERR خالی"
+        return f"پایانی={i.get('pClosing')} آخرین={i.get('pDrCotVal')}"
+    def lim():
+        d = cdn(f"/BestLimits/{OWN}").json()
+        return f"{len(d.get('bestLimits') or [])} سطح"
+    def opt():
+        d = cdn("/Instrument/GetInstrumentOptionMarketWatch/0").json()
+        items = d if isinstance(d, list) else (d.get("instrumentOptMarketWatch") or d.get("optionMarketWatch") or d.get("data") or [])
+        if not items and isinstance(d, dict):
+            items = next((v for v in d.values() if isinstance(v, list)), [])
+        if not items: return "ERR خالی"
+        return f"{len(items)} جفت کال/پوت"
+    def codal():
+        d = cdn(f"/Codal/GetPreparedDataByInsCode/5/{OWN}").json()
+        items = None
+        if isinstance(d, dict):
+            for k in ("preparedData", "codal", "data", "items"):
+                if isinstance(d.get(k), list): items = d[k]; break
+        if items is None: return "ERR ساختار نامعلوم: " + ",".join(list(d)[:4] if isinstance(d, dict) else [type(d).__name__])
+        return f"{len(items)} اطلاعیه"
+    def srch():
+        d = cdn("/Instrument/GetInstrumentSearch/\u062e\u0648\u062f\u0631\u0648").json()
+        return f"{len(d.get('instrumentSearch') or [])} نتیجه"
+    def old_hist():
+        r = old(f"https://old.tsetmc.com/tsev2/data/InstTradeHistory.aspx?i={OWN}&Top=5&A=0")
+        row = r.text.replace("\r", "").split(";")[0]
+        return f"{len(r.text)}B / {len(row.split('@' if '@' in row else ','))} ستون"
+    def old_watch():
+        r = old("https://old.tsetmc.com/tsev2/data/MarketWatchPlus.aspx?h=0")
+        return f"{len(r.text)}B"
+    def tgju():
+        with httpx.Client(headers=HDR, timeout=timeout, verify=False) as c:
+            r = c.get("https://api.tgju.org/v1/market/indicator/summary-table-data/geram18"); r.raise_for_status()
+            row = (r.json().get("data") or [None])[0]
+            if not row: return "ERR خالی"
+            return f"گرم ۱۸ = {row[0]}"
+    def cg():
+        with httpx.Client(headers=HDR, timeout=timeout, verify=False) as c:
+            r = c.get("https://api.coingecko.com/api/v3/ping"); r.raise_for_status(); return "OK"
+    tests = [
+        ("CDN بازار (MarketWatch)", mk_watch), ("CDN حقیقی/حقوقی (ClientType)", c_type),
+        ("CDN تاریخچهٔ روزانه (خودرو)", hist), ("CDN تعدیل قیمت (PriceAdjust)", adj),
+        ("CDN اطلاعات قیمت (ClosingPriceInfo)", info), ("CDN عمق بازار (BestLimits)", lim),
+        ("CDN زنجیرهٔ اختیار", opt), ("CDN کدال (اطلاعیه‌ها)", codal),
+        ("CDN جستجو", srch), ("old تاریخچه (InstTradeHistory)", old_hist),
+        ("old دیده‌بان (MarketWatchPlus)", old_watch), ("طلا از tgju", tgju), ("رمزارز (CoinGecko)", cg),
+    ]
+    res = [None] * len(tests)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futs = {ex.submit(t, n, f): i for i, (n, f) in enumerate(tests)}
+        for fu in futs:
+            res[futs[fu]] = fu.result()
+    lines = [f"BourseView selfcheck {time.strftime('%Y-%m-%d %H:%M:%S')}"]
+    delim = "=" * 62
+    lines.append(delim)
+    for r in res:
+        lines.append(("[OK]  " if r["ok"] else "[FAIL]") + f" {r['name']} • {r['ms']}ms • {r['info']}")
+    try:
+        DIAG.write_text("\n".join(lines), encoding="utf-8")
+        (DATA / "diag_report.txt").write_text("\n".join(lines), encoding="utf-8")
+    except Exception:
+        pass
+    return res

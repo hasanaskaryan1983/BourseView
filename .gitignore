@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.log
 app/data/cache.json
+app/data/bourseview.db
 app/data/history.json
 app/data/price_hist.json
 app/data/raw_response.txt
@@ -13,3 +14,7 @@ data/price_hist.json
 data/raw_response.txt
 data/diag.txt
 data/crash.log
+
+app/data/diag_report.txt
+app/data/diag.txt
+app/data/raw_response.txt
