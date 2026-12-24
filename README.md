@@ -14,7 +14,7 @@
 cd app
 pip install -r ../requirements.txt
 python main.py
-# مرورگر: http://127.0.0.1:8550   (متغیرهای BV_HOST / BV_PORT قابل تغییرند)
+# مرورگر: http://127.0.0.1:8551   (متغیرهای BV_HOST / BV_PORT قابل تغییرند)
 ```
 
 ## معماری
@@ -50,4 +50,4 @@ python main.py
 - ساده‌سازی جریان دیده‌بان مطابق فیلم مرجع
 
 ## محیط
-Termux (Android)، Python 3.13، Flet وب روی 127.0.0.1:8550
+Termux (Android)، Python 3.13، Flet وب روی 127.0.0.1:8551 (بدون CDN؛ سرویس‌ورکر خاموش است تا نسخهٔ کهنه کش نشود)

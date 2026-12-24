@@ -1737,4 +1737,4 @@ async def main(page: ft.Page):
     threading.Thread(target=_retry_loop,daemon=True).start()
     render()
 ft.run(main, view=ft.AppView.WEB_BROWSER, host=os.environ.get("BV_HOST", "0.0.0.0"),
-       port=int(os.environ.get("BV_PORT", "8550")), no_cdn=True)
+       port=int(os.environ.get("BV_PORT", "8551")), no_cdn=True)
