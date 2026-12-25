@@ -268,6 +268,19 @@ def get_json(url, timeout=20, retries=2):
     raise last
 
 
+RL_LOCK = threading.Lock()
+RL_LAST = [0.0]
+
+
+def rl_wait(gap=0.1):
+    """فاصلهٔ حداقل بین درخواست‌های تاریخچه تا TSETMC محدودمان نکند."""
+    with RL_LOCK:
+        w = gap - (time.time() - RL_LAST[0])
+        if w > 0:
+            time.sleep(w)
+        RL_LAST[0] = time.time()
+
+
 def get_text(url, timeout=20, retries=1):
     last = None
     for a in range(retries + 1):
@@ -383,22 +396,27 @@ def fetch_ct_all():
     return parse_ct_all(get_json(CDN + "/ClientType/GetClientTypeAll", timeout=20))
 
 
-def fetch_hist(code, days=520):
-    j = get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/{code}/{days}", timeout=18, retries=1)
-    items = j.get("closingPriceDaily") or j.get("closingPriceDailyList") or []
-    rows = []
-    for it in items:
+def universe_from_items(items):
+    """فهرست همهٔ سهم‌ها از پاسخ دیدبان (بدون نیاز به قیمت)."""
+    out = []
+    seen = set()
+    for it in items or []:
         try:
-            d = int(num(it.get("dEven")))
-            c = num(it.get("pClosing")) or num(it.get("pDrCotVal"))
-            v = num(it.get("qTotTran5J"))
-            val = num(it.get("qTotCap"))
-            if d > 19000000 and c > 0:
-                rows.append([d, c, v, val])
+            if not isinstance(it, dict):
+                continue
+            sym = str(it.get("lVal18AFC") or "").strip()
+            code = str(it.get("insCode") or "").strip()
+            if not code or not sym or code in seen or not is_stock(it):
+                continue
+            seen.add(code)
+            out.append((code, sym, str(it.get("lVal30") or sym).strip()))
         except Exception:
             continue
+    return out
+
+
+def _dedup_rows(rows, days):
     rows.sort(key=lambda x: x[0])
-    # حذف تکراری بر اساس تاریخ
     dedup = []
     for r in rows:
         if dedup and dedup[-1][0] == r[0]:
@@ -406,6 +424,61 @@ def fetch_hist(code, days=520):
         else:
             dedup.append(r)
     return dedup[-days:]
+
+
+def _rows_from_old_hist(txt, days):
+    """پارس CSV منبع قدیمی TSETMC: date@pmax@pmin@close@...@value@volume@trades"""
+    rows = []
+    for row in (txt or "").replace("\r", "").split(";"):
+        f = row.split("@" if "@" in row else ",")
+        if len(f) < 8:
+            continue
+        try:
+            d = int(f[0].strip())
+        except Exception:
+            continue
+        c = num(f[3])
+        val = num(f[7])
+        v = num(f[8]) if len(f) > 8 else 0
+        if d > 19000000 and c > 0:
+            rows.append([d, c, v, val])
+    return _dedup_rows(rows, days)
+
+
+def fetch_hist(code, days=520):
+    err = None
+    try:
+        j = get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/{code}/{days}", timeout=18, retries=1)
+        items = j.get("closingPriceDaily") or j.get("closingPriceDailyList") or []
+        rows = []
+        for it in items:
+            try:
+                d = int(num(it.get("dEven")))
+                c = num(it.get("pClosing")) or num(it.get("pDrCotVal"))
+                v = num(it.get("qTotTran5J"))
+                val = num(it.get("qTotCap"))
+                if d > 19000000 and c > 0:
+                    rows.append([d, c, v, val])
+            except Exception:
+                continue
+        rows = _dedup_rows(rows, days)
+        if rows:
+            return rows
+    except Exception as e:
+        err = e
+    # منبع جایگزین: نسخهٔ قدیمی TSETMC
+    try:
+        txt = get_text(f"https://old.tsetmc.com/tsev2/data/InstTradeHistory.aspx?i={code}&Top={days}&A=0",
+                       timeout=18, retries=0)
+        rows = _rows_from_old_hist(txt, days)
+        if rows:
+            return rows
+    except Exception as e:
+        if err is None:
+            err = e
+    if err is not None:
+        raise err
+    return []
 
 
 def fetch_ct_hist(code):
@@ -701,18 +774,34 @@ def prefetch_worker(force=False):
     try:
         today = day_str()
         prev = kv_get("prep", {}) or {}
-        if not force and prev.get("day") == today and prev.get("status") == "done":
-            with LOCK:
-                PREP.update(prev)
-            PREP_RUNNING[0] = False
-            return
+        if not force and prev.get("day") == today:
+            pc = prev.get("complete")
+            if pc is None:
+                pc = prev.get("status") == "done"
+            if prev.get("status") == "done" and pc:
+                with LOCK:
+                    PREP.update(prev)
+                return
         with LOCK:
             PREP.update({"status": "running", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0,
-                         "day": today, "msg": "دریافت فهرست نمادها...", "started": started,
-                         "finished": None})
-        items = fetch_watch()
-        rows = parse_watch(items)
-        univ = [(r["code"], r["sym"], r["name"]) for r in rows]
+                         "complete": False, "day": today, "msg": "دریافت فهرست نمادها...",
+                         "started": started, "finished": None})
+        fetch_err = ""
+        try:
+            items = fetch_watch()
+        except Exception as e:
+            items = []
+            fetch_err = type(e).__name__
+        univ = universe_from_items(items)
+        if not univ:
+            univ = [(c, s, n) for c, (s, n) in UNIVERSE.items()]
+        if not univ:
+            with LOCK:
+                PREP.update({"status": "error", "done": 0, "total": 0, "complete": False, "day": today,
+                             "msg": "فهرست نمادها خالی بود" + (f" (خطا: {fetch_err})" if fetch_err else ""),
+                             "finished": time.time()})
+            kv_set("prep", dict(PREP))
+            return
         with LOCK:
             PREP["total"] = len(univ)
             PREP["msg"] = f"دریافت تاریخچه ۰ از {len(univ)}"
@@ -722,7 +811,8 @@ def prefetch_worker(force=False):
                 existing.setdefault(code, {})["hist"] = upd
             for code, sym, name, upd in con.execute("SELECT code,sym,name,updated FROM cthist"):
                 existing.setdefault(code, {})["ct"] = upd
-        done = ok_h = ok_c = 0
+        done = ok_h = ok_c = err_h = err_c = 0
+        first_err = [""]
 
         def work(t):
             code, sym, name = t
@@ -733,17 +823,19 @@ def prefetch_worker(force=False):
             he = ce = None
             if not h:
                 try:
+                    rl_wait(0.1)
                     hrows = fetch_hist(code, 520)
                 except Exception as e:
-                    he = type(e).__name__
+                    he = f"{type(e).__name__}: {str(e)[:80]}"
             if not c:
                 try:
+                    rl_wait(0.1)
                     crows = fetch_ct_hist(code)
                 except Exception as e:
-                    ce = type(e).__name__
+                    ce = f"{type(e).__name__}: {str(e)[:80]}"
             return code, sym, name, h, c, hrows, crows, he, ce
 
-        with ThreadPoolExecutor(max_workers=6) as ex:
+        with ThreadPoolExecutor(max_workers=5) as ex:
             for code, sym, name, h, c, hrows, crows, he, ce in ex.map(work, univ):
                 try:
                     with db() as con:
@@ -755,34 +847,41 @@ def prefetch_worker(force=False):
                             con.execute("INSERT INTO cthist(code,sym,name,updated,rows) VALUES(?,?,?,?,?) "
                                         "ON CONFLICT(code) DO UPDATE SET sym=excluded.sym,name=excluded.name,updated=excluded.updated,rows=excluded.rows",
                                         (code, sym, name, today, json.dumps(crows)))
-                        if h:
-                            ok_h += 1
-                        if c:
-                            ok_c += 1
-                        if hrows:
-                            ok_h += 1
-                        if crows:
-                            ok_c += 1
                 except Exception:
                     pass
+                if h or hrows:
+                    ok_h += 1
+                elif he:
+                    err_h += 1
+                    if not first_err[0]:
+                        first_err[0] = he
+                if c or crows:
+                    ok_c += 1
+                elif ce:
+                    err_c += 1
+                    if not first_err[0]:
+                        first_err[0] = ce
                 done += 1
                 if done % 5 == 0 or done == len(univ):
                     with LOCK:
                         PREP.update({"done": done, "ok_hist": ok_h, "ok_ct": ok_c,
                                      "msg": f"تاریخچه {done} از {len(univ)} نماد"})
-        status = "done" if ok_h > 0 else "error"
-        msg = "آماده" if ok_h > 0 else "دریافت تاریخچه ناموفق بود"
+        total = len(univ)
+        complete = ok_h >= max(1, int(math.ceil(total * 0.95)))
+        if ok_h > 0:
+            status = "done"
+            msg = "آماده" if complete else f"{ok_h} از {total} نماد تاریخچه دارند"
+        else:
+            status = "error"
+            msg = "هیچ تاریخی دریافت نشد" + (f" — خطا: {first_err[0]}" if first_err[0] else " — پاسخ خالی بود")
         with LOCK:
-            PREP.update({"status": status, "done": done, "total": len(univ), "ok_hist": ok_h,
-                         "ok_ct": ok_c, "day": today, "msg": msg,
-                         "started": started, "finished": time.time()})
+            PREP.update({"status": status, "complete": complete, "done": done, "total": total,
+                         "ok_hist": ok_h, "ok_ct": ok_c, "err_hist": err_h, "err_ct": err_c,
+                         "day": today, "msg": msg, "started": started, "finished": time.time()})
             TOPS_CACHE.clear()
             AVG_CACHE["day"] = ""
         kv_set("prep", dict(PREP))
         kv_set("prep_day", today)
-        with db() as con:
-            for code, sym, name, *_ in univ:
-                pass
         UNIVERSE_SAVE(univ)
     except Exception as e:
         with LOCK:
@@ -806,18 +905,29 @@ def load_universe():
         UNIVERSE[c] = (s, n)
 
 
-def maybe_start_prefetch(force=False):
+def maybe_start_prefetch(force=False, auto=False):
     if DEMO:
         return
     if PREP_RUNNING[0]:
         return
     today = day_str()
     prev = kv_get("prep", {}) or {}
-    if not force and prev.get("day") == today and prev.get("status") == "done":
-        with LOCK:
-            if PREP.get("status") != "done":
-                PREP.update(prev)
-        return
+    if not force and prev.get("day") == today:
+        pc = prev.get("complete")
+        if pc is None:
+            pc = prev.get("status") == "done"
+        if prev.get("status") == "done" and pc:
+            with LOCK:
+                if PREP.get("status") != "done":
+                    PREP.update(prev)
+            return
+        # اگر تلاش قبلی ناقص/ناموفق بود، فقط خودکار و هر ۱۵ دقیقه یک بار دوباره تلاش کن
+        if auto and prev.get("status") in ("done", "error") and \
+                time.time() - (prev.get("finished") or 0) < 900:
+            with LOCK:
+                if PREP.get("status") in ("idle", "error"):
+                    PREP.update(prev)
+            return
     threading.Thread(target=prefetch_worker, args=(force,), daemon=True).start()
 
 
@@ -1112,7 +1222,7 @@ def monitor_loop():
                 STATE["status"] = "داده زنده TSETMC" if rows else "دیده‌بان خالی بود"
                 STATE["phase"] = "live"
             # پیش‌بارگذاری تاریخچه در روز جدید یا اگر انجام نشده
-            maybe_start_prefetch()
+            maybe_start_prefetch(auto=True)
             interval = max(2.0, min(15.0, float(cfg_effective().get("poll_interval", 3))))
             time.sleep(interval if market else 25)
         except Exception as e:
@@ -1479,11 +1589,12 @@ def live_payload(since=0):
 
 def run_diag():
     res = []
+    test_code = next(iter(UNIVERSE), "46348559193224090")
     tests = [
         ("دیده‌بان بازار (GetMarketWatch + صف)", lambda: (lambda items: (len(items), f"{len(parse_watch(items))} سهم"))(fetch_watch())),
         ("حقیقی/حقوقی همه (GetClientTypeAll)", lambda: (lambda d: (len(d), "ok"))(fetch_ct_all())),
-        ("تاریخچه روزانه (GetClosingPriceDailyList)", lambda: (lambda j: (len(j.get('closingPriceDaily') or []), "ok"))(get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/17914401175772326/5", timeout=15, retries=0))),
-        ("تاریخچه حقیقی/حقوقی (GetClientTypeHistory)", lambda: (lambda j: (len(j.get('clientType') or []), "ok"))(get_json(f"{CDN}/ClientType/GetClientTypeHistory/17914401175772326", timeout=15, retries=0))),
+        ("تاریخچه روزانه (GetClosingPriceDailyList)", lambda: (lambda j: (len(j.get('closingPriceDaily') or []), "ok"))(get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/{test_code}/5", timeout=15, retries=0))),
+        ("تاریخچه حقیقی/حقوقی (GetClientTypeHistory)", lambda: (lambda j: (len(j.get('clientType') or []), "ok"))(get_json(f"{CDN}/ClientType/GetClientTypeHistory/{test_code}", timeout=15, retries=0))),
     ]
     for name, fn in tests:
         t0 = time.time()
@@ -1491,7 +1602,7 @@ def run_diag():
             n, det = fn()
             res.append({"name": name, "ok": True, "detail": f"{det} ({n})", "ms": int((time.time() - t0) * 1000)})
         except Exception as e:
-            res.append({"name": name, "ok": False, "detail": type(e).__name__, "ms": int((time.time() - t0) * 1000)})
+            res.append({"name": name, "ok": False, "detail": f"{type(e).__name__}: {str(e)[:100]}", "ms": int((time.time() - t0) * 1000)})
     ok, msg, rows = fetch_blocks()
     res.append({"name": "معاملات بلوکی", "ok": bool(ok), "detail": (f"{len(rows)} ردیف" if ok else msg), "ms": 0})
     txt = "\n".join(f"{'OK' if r['ok'] else 'FAIL'}\t{r['name']}\t{r['detail']}\t{r['ms']}ms" for r in res)

@@ -541,7 +541,7 @@ function renderLive() {
   if (!vols.length) {
     if (prep.status === "running") $("#volBody").innerHTML = emptyBox("<span class='loader'></span> تاریخچه در حال آماده‌سازی است (" + faNum(prep.done || 0) + " از " + faNum(prep.total || 0) + ")؛ بعد از آماده شدن، جهش حجم اینجا می‌آید.");
     else if (prep.status === "idle") $("#volBody").innerHTML = emptyBox("تاریخچه هنوز شروع نشده؛ دکمهٔ «دریافت دوبارهٔ تاریخچه» در تب هشدارها را بزنید.");
-    else $("#volBody").innerHTML = emptyBox("فعلاً نمادی با حجم بیش از ۱٫۲ برابر میانگین ۳۰ روزه نیست." + (prep.status === "error" ? " (دریافت تاریخچه ناموفق بود: " + esc(prep.msg || "") + ")" : ""));
+    else $("#volBody").innerHTML = emptyBox("فعلاً نمادی با حجم بیش از ۱٫۲ برابر میانگین ۳۰ روزه نیست." + (prep.status === "error" ? " (" + esc(prep.msg || "دریافت تاریخچه ناموفق بود") + ")" : ""));
   } else {
     const mult = (live.cfg || {}).vol_mult || 2;
     $("#volBody").innerHTML = table(["نماد", "قیمت / تغییر", "امروز / میانگین ۳۰ روزه (م)", "نسبت"],
@@ -593,7 +593,7 @@ function renderHeader() {
     pst.textContent = "دریافت تاریخچه: " + faNum(ptotal) + " از " + faNum(ptotal) + " نماد — تمام شد";
     pfill.style.width = "100%";
   } else if (prep.status === "error") {
-    pst.textContent = "دریافت تاریخچه ناموفق بود" + (prep.msg ? " — " + prep.msg : "");
+    pst.textContent = "دریافت تاریخچه ناموفق بود" + (ptotal > 0 ? " — " + faNum(pdone) + " از " + faNum(ptotal) + " نماد" : "") + (prep.msg ? " — " + prep.msg : "");
     pfill.style.width = (ptotal > 0 ? Math.min(100, Math.round(pdone * 100 / ptotal)) : 0) + "%";
   } else {
     pst.textContent = "دریافت تاریخچه: هنوز شروع نشده";
