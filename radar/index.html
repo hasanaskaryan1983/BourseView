@@ -225,7 +225,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
           <button data-m="in" class="on">ورود پول</button><button data-m="out">خروج پول</button>
         </div>
       </div>
-      <p class="hint">خالص خرید حقیقی از ClientType TSETMC (حجم خرید حقیقی منهای فروش حقیقی × قیمت). تغییر ستون آخر نسبت به پنجرهٔ پول حقیقی در تنظیمات است. دادهٔ ClientType ممکن است چند ثانیه تا چند دقیقه تأخیر داشته باشد.</p>
+      <p class="hint">خالص خرید حقیقی از ClientType TSETMC (حجم خرید حقیقی منهای فروش حقیقی × قیمت). تغییر ستون آخر نسبت به پنجرهٔ پول حقیقی در تنظیمات است. ارزش امروز با میانگین قیمت روز تقریبی است؛ در بازه‌های تاریخی از ارزش دقیق ClientType استفاده می‌شود. دادهٔ ClientType ممکن است چند ثانیه تا چند دقیقه تأخیر داشته باشد.</p>
       <div id="smartBody"></div>
     </div>
     <div class="card">
@@ -249,18 +249,19 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
       <p class="hint" id="topsHint"></p>
       <div id="topsBody"><div class="empty"><span class="loader"></span> در حال محاسبه…</div></div>
     </div>
-    <p class="footerNote">بازده از قیمت پایانی، حجم تجمعی از تاریخچهٔ روزانه، و پول حقیقی از تاریخچهٔ ClientType محاسبه می‌شود. بازه‌ها: هفته ۵ روز کاری، ماه ۲۱ روز، سال ۲۵۲ روز کاری.</p>
+    <p class="footerNote">بازده از قیمت پایانی تعدیل‌شده (برای افزایش سرمایه و مجمع)، حجم تجمعی از تاریخچهٔ روزانه، و پول حقیقی از تاریخچهٔ ClientType محاسبه می‌شود. بازه‌ها: هفته ۵ روز کاری، ماه ۲۱ روز، سال ۲۵۲ روز کاری.</p>
   </section>
 
   <!-- indicators -->
   <section id="tab-ind" class="tab">
     <div class="card">
-      <div class="ch"><h2>RSI و MACD</h2><span class="muted" id="indUpd"></span></div>
+      <div class="ch"><h2>تحلیل روند</h2><span class="muted" id="indUpd"></span></div>
       <div class="chips" id="tfChips">
         <button data-tf="daily" class="on">روزانه</button><button data-tf="weekly">هفتگی</button>
       </div>
+      <div class="chips" id="trendChips"></div>
       <div class="chips" id="zoneChips"></div>
-      <p class="hint">RSI ۱۴ و MACD(12,26,9) روی قیمت پایانی محاسبه شده‌اند. «کم‌فشار» یعنی RSI بین ۳۰ تا ۴۵؛ «اشباع فروش» RSI ≤ ۳۰ و «اشباع خرید» RSI ≥ ۷۰. این جدول فقط تحلیل است و توصیهٔ خرید یا فروش نیست.</p>
+      <p class="hint">همهٔ اندیکاتورها روی قیمت پایانی تعدیل‌شده محاسبه شده‌اند. هفتهٔ معاملاتی از شنبه شروع می‌شود. RSI(۱۴)، MACD(12,26,9)، ADX(۱۴) با +DI/−DI (قدرت روند؛ بالای ۲۰ یعنی روند فعال)، MFI(۱۴) (RSI حجم‌وزنی)، EMAهای ۲۰/۵۰/۲۰۰ (جهت روند)، بولینگر(۲۰,۲) (فشردگی و نوسان) و ATR(۱۴) (نوسان روزانه) به‌همراه ایچیموکو. «امتیاز روند» جمع نشانه‌های صعودی/نزولی از ۰ تا ۱۰۰ است. این جدول فقط تحلیل است و توصیهٔ خرید یا فروش نیست.</p>
       <div id="indBody"><div class="empty"><span class="loader"></span> در حال محاسبه…</div></div>
     </div>
   </section>
@@ -292,7 +293,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
 <nav class="bottom">
   <button data-tab="live" class="on"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>زنده</span></button>
   <button data-tab="tops"><svg viewBox="0 0 24 24"><path d="M5 20v-9M12 20V5M19 20v-7M3 20h18"/></svg><span>برترین‌ها</span></button>
-  <button data-tab="ind"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 6-8"/><path d="M15 6h3v3"/></svg><span>RSI/MACD</span></button>
+  <button data-tab="ind"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 6-8"/><path d="M15 6h3v3"/></svg><span>تحلیل روند</span></button>
   <button data-tab="alerts"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 10-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21a2 2 0 004 0"/></svg><span>هشدارها</span></button>
 </nav>
 <div id="toast" class="toast hidden"></div>
@@ -356,6 +357,7 @@ let topsLoading = false;
 let indData = null;
 let indTf = "daily";
 let indZone = "all";
+let indTrend = "all";
 let indLoading = false;
 let soundOn = false;
 let audioCtx = null;
@@ -453,15 +455,27 @@ function openSymbol(code) {
     renderSymbol(j);
   }).catch(e => { $("#modalBody").innerHTML = emptyBox("خطا در دریافت جزئیات: " + esc(e.message)); });
 }
+const TREND_CLASS = {"صعودی قوی": "green", "صعودی": "green", "خنثی": "gray", "نزولی": "red", "نزولی قوی": "red"};
+function trendBadge(ind) {
+  if (!ind || !ind.trend) return "<span class='badge gray'>—</span>";
+  return "<span class='badge " + (TREND_CLASS[ind.trend] || "gray") + "'>" + esc(ind.trend) + " " + faNum(ind.score) + "</span>";
+}
 function indBox(title, ind) {
   if (!ind) return "<div class='indbox'><h4>" + title + "</h4><b class='muted'>داده کافی نیست</b><div class='muted'>تاریخچه کافی برای محاسبه موجود نیست.</div></div>";
-  const zcls = ind.rsi === null ? "gray" : ind.rsi <= 30 ? "blue" : ind.rsi < 45 ? "green" : ind.rsi >= 70 ? "red" : "gray";
-  const crossTxt = ind.cross === "up" ? "<span class='badge green'>کراس صعودی تازه</span>" : ind.cross === "down" ? "<span class='badge red'>کراس نزولی تازه</span>" : "";
-  const histCls = ind.hist === null ? "" : (ind.hist >= 0 ? "pos" : "neg");
-  return "<div class='indbox'><h4>" + title + "</h4>" +
-    "<div style='display:flex;justify-content:space-between;align-items:center;gap:4px'><b class='num'>RSI " + faNum(ind.rsi, 1) + "</b><span class='badge " + zcls + "'>" + esc(ind.zone) + "</span></div>" +
-    "<div class='muted' style='margin-top:3px'>MACD: <span class='" + histCls + "'>" + faNum(ind.macd, 2) + "</span> | سیگنال: " + faNum(ind.signal, 2) + " | هیستوگرام: <span class='" + histCls + "'>" + faNum(ind.hist, 2) + "</span></div>" +
-    "<div style='margin-top:4px'><span class='badge " + (ind.hist !== null && ind.hist >= 0 ? "green" : ind.hist !== null ? "red" : "gray") + "'>" + (ind.hist === null ? "—" : ind.hist >= 0 ? "بالای سیگنال" : "زیر سیگنال") + "</span> " + crossTxt + "</div></div>";
+  const histCls = ind.hist === null || ind.hist === undefined ? "" : (ind.hist >= 0 ? "pos" : "neg");
+  const crossTxt = ind.cross === "up" ? " <span class='badge green'>کراس صعودی</span>" : ind.cross === "down" ? " <span class='badge red'>کراس نزولی</span>" : "";
+  let h = "<div class='indbox'><h4>" + title + "</h4>";
+  h += "<div style='display:flex;justify-content:space-between;align-items:center;gap:4px;flex-wrap:wrap'><b>امتیاز روند " + faNum(ind.score) + "</b>" + trendBadge(ind) + "</div>";
+  h += "<div class='muted' style='margin-top:4px;line-height:1.95'>";
+  h += "RSI: <b>" + faNum(ind.rsi, 1) + "</b> (" + esc(ind.zone) + ")";
+  h += "<br>MACD: <span class='" + histCls + "'>" + faNum(ind.macd, 2) + "</span> | سیگنال: " + faNum(ind.signal, 2) + " | هیست: <span class='" + histCls + "'>" + faNum(ind.hist, 2) + "</span>" + crossTxt;
+  h += "<br>ADX: <b>" + faNum(ind.adx, 1) + "</b> | +DI: " + faNum(ind.di_plus, 1) + " | −DI: " + faNum(ind.di_minus, 1);
+  h += "<br>MFI: <b>" + faNum(ind.mfi, 1) + "</b> | ATR٪: " + faNum(ind.atr_pct, 2);
+  h += "<br>EMA: ۲۰=" + faPrice(ind.ema20) + " | ۵۰=" + faPrice(ind.ema50) + " | ۲۰۰=" + faPrice(ind.ema200) + " (" + esc(ind.ema_align || "—") + ")";
+  h += "<br>بولینگر: %B=" + faNum(ind.bb_pct, 2) + (ind.bb_squeeze ? " <span class='badge orange'>فشرده</span>" : "") + " | پهنا: " + faNum(ind.bb_width, 1) + "٪";
+  if (ind.ichi_pos && ind.ichi_pos !== "—") h += "<br>ایچیموکو: " + esc(ind.ichi_pos) + " | TK: " + esc(ind.ichi_tk || "—");
+  h += "</div></div>";
+  return h;
 }
 function renderSymbol(s) {
   let h = "<h2 style='margin:4px 0 0;font-size:17px'>" + esc(s.sym) + " <span class='muted' style='font-weight:400'>" + esc(s.name) + "</span></h2>";
@@ -710,6 +724,7 @@ function renderTops() {
 
 /* ---------- indicators ---------- */
 const ZONES = [["all","همه"],["oversold","اشباع فروش"],["low","کم‌فشار (RSI ۳۰–۴۵)"],["neutral","خنثی"],["up","صعودی"],["overbought","اشباع خرید"],["crossup","کراس صعودی تازه"],["crossdown","کراس نزولی تازه"]];
+const TRENDS = [["all","همه"],["strong_up","صعودی قوی"],["up","صعودی"],["neutral","خنثی"],["down","نزولی"],["strong_down","نزولی قوی"],["align_up","روزانه+هفتگی صعودی"],["align_down","روزانه+هفتگی نزولی"]];
 function zoneMatch(r, z) {
   if (z === "all") return true;
   if (z === "oversold") return r.rsi !== null && r.rsi <= 30;
@@ -721,11 +736,24 @@ function zoneMatch(r, z) {
   if (z === "crossdown") return r.cross === "down";
   return true;
 }
+function trendMatch(r, key, wmap) {
+  if (key === "all") return true;
+  if (key === "strong_up") return r.trend === "صعودی قوی";
+  if (key === "up") return r.trend === "صعودی" || r.trend === "صعودی قوی";
+  if (key === "neutral") return r.trend === "خنثی";
+  if (key === "down") return r.trend === "نزولی" || r.trend === "نزولی قوی";
+  if (key === "strong_down") return r.trend === "نزولی قوی";
+  const w = wmap[r.code];
+  if (!w || !w.trend || !r.trend) return false;
+  if (key === "align_up") return r.trend.indexOf("صعودی") >= 0 && w.trend.indexOf("صعودی") >= 0;
+  if (key === "align_down") return r.trend.indexOf("نزولی") >= 0 && w.trend.indexOf("نزولی") >= 0;
+  return true;
+}
 async function loadIndicators(force) {
   if (indData && !force) { renderIndicators(); return; }
   if (indLoading) return;
   indLoading = true;
-  $("#indBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال محاسبهٔ RSI و MACD…</div>";
+  $("#indBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال محاسبهٔ اندیکاتورهای روند…</div>";
   try {
     const r = await fetch("/api/indicators", {cache: "no-store"});
     indData = await r.json();
@@ -740,14 +768,23 @@ function renderIndicators() {
   $$("#tfChips button").forEach(b => b.onclick = () => { indTf = b.dataset.tf; if (!indData) loadIndicators(); else renderIndicators(); });
   if (!indData) return;
   const all = (indData[indTf] || []);
+  const wmap = {};
+  (indData.weekly || []).forEach(x => wmap[x.code] = x);
+  const tc = $("#trendChips");
+  tc.innerHTML = TRENDS.map(([k, lab]) => {
+    const cnt = all.filter(r => trendMatch(r, k, wmap)).length;
+    return "<button data-tr='" + k + "'" + (k === indTrend ? " class='on'" : "") + ">" + lab + " <span class='muted'>" + faNum(cnt) + "</span></button>";
+  }).join("");
+  tc.onclick = (e) => { const b = e.target.closest("button"); if (!b) return; indTrend = b.dataset.tr; renderIndicators(); };
+  const trendList = all.filter(r => trendMatch(r, indTrend, wmap));
   const zc = $("#zoneChips");
   zc.innerHTML = ZONES.map(([k, lab]) => {
-    const cnt = all.filter(r => zoneMatch(r, k)).length;
+    const cnt = trendList.filter(r => zoneMatch(r, k)).length;
     return "<button data-z='" + k + "'" + (k === indZone ? " class='on'" : "") + ">" + lab + " <span class='muted'>" + faNum(cnt) + "</span></button>";
   }).join("");
   zc.onclick = (e) => { const b = e.target.closest("button"); if (!b) return; indZone = b.dataset.z; renderIndicators(); };
   $("#indUpd").textContent = "محاسبه: " + (indData.updated || "—") + " | " + faNum(indData.hist_count || 0) + " نماد با تاریخچه";
-  const rows = all.filter(r => zoneMatch(r, indZone)).slice(0, 120);
+  const rows = trendList.filter(r => zoneMatch(r, indZone)).slice(0, 150);
   const prep = indData.prep || {};
   if (!rows.length) {
     if (prep.status === "running") $("#indBody").innerHTML = emptyBox("<span class='loader'></span> تاریخچه در حال آماده‌سازی است (" + faNum(prep.done || 0) + " از " + faNum(prep.total || 0) + ").");
@@ -755,13 +792,20 @@ function renderIndicators() {
     else $("#indBody").innerHTML = emptyBox("در این دسته نمادی نیست.");
     return;
   }
-  const html = table(["نماد", "قیمت", "RSI", "MACD", "هیستوگرام", "وضعیت مکدی", "منطقه"],
+  const html = table(["نماد", "قیمت", "روند", "RSI", "MACD / هیست", "ADX / DI", "MFI", "EMA", "ATR٪"],
     rows.map(r => {
       const zcls = r.zone === "اشباع فروش" ? "blue" : r.zone === "کم‌فشار" ? "green" : r.zone === "اشباع خرید" ? "red" : r.zone === "صعودی" ? "orange" : "gray";
+      const histCls = r.hist === null || r.hist === undefined ? "" : (r.hist >= 0 ? "pos" : "neg");
+      const mfiCls = r.mfi === null || r.mfi === undefined ? "" : (r.mfi >= 50 ? "pos" : "neg");
       const cr = r.cross === "up" ? " <span class='badge green'>کراس صعودی</span>" : r.cross === "down" ? " <span class='badge red'>کراس نزولی</span>" : "";
       return "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
-        "<td>" + faPrice(r.price) + "</td><td><b>" + faNum(r.rsi, 1) + "</b></td><td>" + faNum(r.macd, 2) + "</td><td class='" + (r.hist === null ? "" : r.hist >= 0 ? "pos" : "neg") + "'>" + faNum(r.hist, 2) + "</td>" +
-        "<td><span class='badge " + (r.hist === null ? "gray" : r.hist >= 0 ? "green" : "red") + "'>" + (r.hist === null ? "—" : r.hist >= 0 ? "بالای سیگنال" : "زیر سیگنال") + "</span>" + cr + "</td><td><span class='badge " + zcls + "'>" + esc(r.zone) + "</span></td></tr>";
+        "<td>" + faPrice(r.price) + "</td><td>" + trendBadge(r) + "</td>" +
+        "<td><b>" + faNum(r.rsi, 1) + "</b><small><span class='badge " + zcls + "'>" + esc(r.zone) + "</span></small></td>" +
+        "<td>" + faNum(r.macd, 2) + "<small class='" + histCls + "'>هیست: " + faNum(r.hist, 2) + cr + "</small></td>" +
+        "<td><b>" + faNum(r.adx, 1) + "</b><small>+DI " + faNum(r.di_plus, 1) + " / −DI " + faNum(r.di_minus, 1) + "</small></td>" +
+        "<td><b class='" + mfiCls + "'>" + faNum(r.mfi, 1) + "</b></td>" +
+        "<td><span class='badge " + (r.ema_align === "صعودی" ? "green" : r.ema_align === "نزولی" ? "red" : "gray") + "'>" + esc(r.ema_align || "—") + "</span>" + (r.bb_squeeze ? " <span class='badge orange'>فشرده</span>" : "") + "</td>" +
+        "<td>" + faNum(r.atr_pct, 2) + "</td></tr>";
     }));
   $("#indBody").innerHTML = html;
 }

@@ -124,7 +124,8 @@ COOL = {}           # (code, kind) -> ts
 VOL_ALERTED = set() # (day_even, code)
 FLOW_ALERTED_DAY = set()
 UNIVERSE = {}       # code -> (sym, name)
-PREP_VER = "v2"      # تغییر ساختار ردیف تاریخچه (افزودن قیمت مرجع) → دریافت دوباره
+PREP_VER = "v3"      # ردیف تاریخچه ۷ ستونه (مرجع + سقف/کف) و فهرست کامل‌تر سهم‌ها → دریافت دوباره
+STOCK_ISIN_PREFIXES = ("IRO1", "IRO3", "IRO5", "IRO7")  # بورس، فرابورس، نوآفرین، بازار پایه
 PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0,
         "day": "", "msg": "", "started": None, "finished": None}
 PREP_RUNNING = [False]
@@ -156,9 +157,9 @@ def num(x, default=0.0):
 
 
 def is_stock(it):
-    """فقط سهم عادی (بورس/فرابورس/نوآفرین)؛ صندوق/آتی/اختیار/حق تقدم کنار گذاشته می‌شود."""
-    isin = str(it.get("insID") or it.get("cIsin") or "").upper()
-    if isin.startswith("IRO1") or isin.startswith("IRO5"):
+    """فقط سهم عادی (بورس/فرابورس/نوآفرین/بازار پایه)؛ صندوق/آتی/اختیار/حق تقدم کنار گذاشته می‌شود."""
+    isin = str(it.get("insID") or it.get("cIsin") or "").strip().upper()
+    if isin.startswith(STOCK_ISIN_PREFIXES):
         return True
     if isin:
         return False
@@ -492,8 +493,10 @@ def _rows_from_old_hist(txt, days):
         val = num(f[7])
         v = num(f[8]) if len(f) > 8 else 0
         y = num(f[6]) if len(f) > 6 else 0
+        hi = num(f[1]) if len(f) > 1 else 0
+        lo = num(f[2]) if len(f) > 2 else 0
         if d > 19000000 and c > 0:
-            rows.append([d, c, v, val, y])
+            rows.append([d, c, v, val, y, hi or c, lo or c])
     return _dedup_rows(rows, days)
 
 
@@ -510,8 +513,10 @@ def fetch_hist(code, days=520):
                 v = num(it.get("qTotTran5J"))
                 val = num(it.get("qTotCap"))
                 y = num(it.get("priceYesterday"))
+                hi = num(it.get("priceMax")) or c
+                lo = num(it.get("priceMin")) or c
                 if d > 19000000 and c > 0:
-                    rows.append([d, c, v, val, y])
+                    rows.append([d, c, v, val, y, hi, lo])
             except Exception:
                 continue
         rows = _dedup_rows(rows, days)
@@ -553,7 +558,7 @@ def fetch_ct_hist(code):
         except Exception:
             continue
     rows.sort(key=lambda x: x[0])
-    return rows[-300:]
+    return rows[-520:]
 
 
 def fetch_blocks(timeout=6):
@@ -664,9 +669,11 @@ def demo_init():
                         change = ((seed % 2001) - 950) / 10000.0
                         if idx % 5 == 0:
                             change = (change - 0.002)
+                        prevp = price
                         price = max(100.0, price * (1 + change))
                         v = int((3_000_000 + (seed % 20_000_000)) * (1 + (idx % 4) * 0.3))
-                        rows.append([int(cal.strftime("%Y%m%d")), round(price, 1), v, v * price])
+                        rows.append([int(cal.strftime("%Y%m%d")), round(price, 1), v, v * price,
+                                     round(prevp, 1), round(price * 1.015, 1), round(price * 0.985, 1)])
                         if cnt >= 250:
                             nv = ((seed % 1000) - 450) * 500000.0
                             if idx % 3 == 0:
@@ -1000,16 +1007,52 @@ def process_snapshot(rows, ct_map, blocks=None):
     t = time.time()
     cfg = cfg_effective()
     de = day_even()
+    if not rows:
+        return
+    with LOCK:
+        old_day = dict(STATE.get("day") or {})
+    # دادهٔ بعد از بازار ممکن است صفر/ناقص شود؛ مقدار معتبر همان روز را نگه دار
+    for r in rows:
+        prev = old_day.get(r["code"])
+        if not isinstance(prev, dict) or int(prev.get("dEven") or 0) != int(r.get("dEven") or 0):
+            continue
+        if r.get("vol", 0) <= 0:
+            r["vol"] = num(prev.get("vol"))
+        if r.get("val", 0) <= 0:
+            r["val"] = num(prev.get("val"))
+        if r.get("last", 0) <= 0:
+            r["last"] = num(prev.get("price"))
+        if r.get("close", 0) <= 0:
+            r["close"] = num(prev.get("close")) or r["last"]
+        if r.get("yest", 0) <= 0:
+            r["yest"] = num(prev.get("yest"))
+        if r.get("pmax", 0) <= 0:
+            r["pmax"] = num(prev.get("pmax"))
+        if r.get("pmin", 0) <= 0:
+            r["pmin"] = num(prev.get("pmin"))
+        if r.get("yest", 0) > 0:
+            r["d"] = round((r["last"] / r["yest"] - 1) * 100, 2)
+            r["dc"] = round((r["close"] / r["yest"] - 1) * 100, 2)
     # ادغام ct در ردیف‌ها
     for r in rows:
+        prev = old_day.get(r["code"])
         c = ct_map.get(r["code"])
-        if c:
+        if c and (num(c.get("bi_v")) + num(c.get("si_v"))) > 0:
             bi, si = num(c.get("bi_v")), num(c.get("si_v"))
+            avg = (r["val"] / r["vol"]) if (r["vol"] > 0 and r["val"] > 0) else r["last"]
             r.update(bi_v=bi, si_v=si, bn_v=num(c.get("bn_v")), sn_v=num(c.get("sn_v")),
-                     net_i_vol=bi - si,
-                     net_i_val=(bi - si) * ((r["val"] / r["vol"]) if (r["vol"] > 0 and r["val"] > 0) else r["last"]),
-                     net_i_hamt=round((bi - si) * ((r["val"] / r["vol"]) if (r["vol"] > 0 and r["val"] > 0) else r["last"]) / HAMT, 4),
+                     net_i_vol=bi - si, net_i_val=(bi - si) * avg,
+                     net_i_hamt=round((bi - si) * avg / HAMT, 4),
                      ratio_i=round(bi / (bi + si), 3) if (bi + si) > 0 else None, ct=True)
+        elif isinstance(prev, dict) and prev.get("ct") and int(prev.get("dEven") or 0) == int(r.get("dEven") or 0):
+            # دادهٔ حقیقی/حقوقی هنوز نرسیده یا صفر شده؛ مقدار معتبر قبلی را نگه دار
+            for k in ("bi_v", "si_v", "bn_v", "sn_v", "net_i_vol", "net_i_val", "net_i_hamt", "ratio_i"):
+                r[k] = prev.get(k)
+            r["ct"] = True
+        else:
+            avg = (r["val"] / r["vol"]) if (r["vol"] > 0 and r["val"] > 0) else r["last"]
+            r.update(net_i_vol=r.get("net_i_vol", 0.0), net_i_val=(r.get("net_i_vol", 0.0) * avg),
+                     net_i_hamt=round((r.get("net_i_vol", 0.0) * avg) / HAMT, 4), ct=False)
     # آستانه حجم از تاریخچه
     avgs = get_avg30()
     sell_list, buy_list, smart_rows, vol_rows, smart_in, smart_out = [], [], [], [], [], []
@@ -1143,6 +1186,13 @@ def process_snapshot(rows, ct_map, blocks=None):
     smart_in.sort(key=lambda x: -x["net_hamt"])
     smart_out.sort(key=lambda x: x["net_hamt"])
     vol_rows.sort(key=lambda x: -x["ratio"])
+    cur_de = max([int(r.get("dEven") or 0) for r in rows] or [0])
+    merged_day = dict(day_snap)
+    for code, prev in old_day.items():
+        if code in merged_day or not isinstance(prev, dict):
+            continue
+        if cur_de > 0 and int(prev.get("dEven") or 0) == cur_de and num(prev.get("vol")) > 0:
+            merged_day[code] = prev
     with LOCK:
         STATE.update({
             "last_update": now_tehran().strftime("%H:%M:%S"),
@@ -1156,7 +1206,7 @@ def process_snapshot(rows, ct_map, blocks=None):
             "smart_out": smart_out[:60],
             "smart_rows": smart_rows,
             "volume": vol_rows[:80],
-            "day": day_snap,
+            "day": merged_day,
             "counts": {"stocks": len(rows), "sell_queue": len(sell_list), "buy_queue": len(buy_list),
                        "smart_in": sum(1 for s in smart_rows if s["net_hamt"] > 0),
                        "smart_out": sum(1 for s in smart_rows if s["net_hamt"] < 0),
@@ -1370,17 +1420,27 @@ def merged_series():
             continue
         names[code] = (d.get("sym", ""), d.get("name", ""))
         rows = hist.setdefault(code, [])
-        price = num(d.get("price"))
         vol = num(d.get("vol"))
         val = num(d.get("val"))
+        close = num(d.get("close")) or num(d.get("price"))
         yest = num(d.get("yest"))
-        if price > 0 and (not rows or rows[-1][0] < de):
-            rows.append([de, price, vol, val, yest])
-        elif rows and rows[-1][0] == de and vol > 0:
-            rows[-1] = [de, price or rows[-1][1], max(vol, num(rows[-1][2])), max(val, num(rows[-1][3])),
-                        yest or (num(rows[-1][4]) if len(rows[-1]) > 4 else 0)]
+        hi = num(d.get("pmax"))
+        lo = num(d.get("pmin"))
+        if close > 0 and vol > 0 and (not rows or rows[-1][0] < de):
+            rows.append([de, close, vol, val, yest, hi or close, lo or close])
+        elif rows and rows[-1][0] == de and close > 0:
+            old = rows[-1]
+            old_hi = num(old[5]) if len(old) > 5 else 0
+            old_lo = num(old[6]) if len(old) > 6 and num(old[6]) > 0 else 0
+            new_lo = min([x for x in (lo, old_lo) if x > 0] or [close])
+            rows[-1] = [de, close, max(vol, num(old[2])), max(val, num(old[3])),
+                        yest or (num(old[4]) if len(old) > 4 else 0),
+                        max(hi, old_hi) or close, new_lo]
         if d.get("ct") and d.get("net_i_val") is not None:
             crows = cth.setdefault(code, [])
+            live_ct = (num(d.get("bi_v")) + num(d.get("si_v"))) > 0
+            if not live_ct:
+                continue
             net_val = num(d.get("net_i_val"))
             if not crows or crows[-1][0] < de:
                 crows.append([de, net_val, num(d.get("net_i_vol"))])
@@ -1389,33 +1449,48 @@ def merged_series():
     return hist, cth, names
 
 
-def adj_closes(rows):
-    """قیمت‌های پایانی تعدیل‌شده بر پایهٔ قیمت مرجع هر روز (priceYesterday).
-    در روز افزایش سرمایه/مجمع، قیمت مرجع تعدیل‌شده است؛ پس زنجیرهٔ نسبت‌ها
-    بازده واقعی را می‌دهد. آخرین مقدار برابر آخرین قیمت واقعی است."""
+def adj_bars(rows):
+    """کندل‌های تعدیل‌شده: [تاریخ، پایانی، سقف، کف، حجم، ارزش].
+    زنجیرهٔ priceYesterday هر روز: در روز افزایش سرمایه/مجمع قیمت مرجع تعدیل‌شده است.
+    آخرین کندل به آخرین قیمت واقعی نرمال می‌شود."""
     out = []
     lvl = None
     prev_c = None
     for r in rows:
         c = num(r[1])
         if c <= 0:
-            out.append(lvl if lvl is not None else 0.0)
             continue
         y = num(r[4]) if len(r) > 4 else 0.0
         if y <= 0:
             y = prev_c if prev_c else c
+        if prev_c and prev_c > 0:
+            ratio = y / prev_c
+            if ratio < 0.02 or ratio > 25:   # دادهٔ نامعتبر → بدون تعدیل
+                y = prev_c
         lvl = c if lvl is None else lvl * (c / y)
-        out.append(lvl)
+        hi = num(r[5]) if len(r) > 5 else 0.0
+        lo = num(r[6]) if len(r) > 6 else 0.0
+        hi = hi if hi > 0 else c
+        lo = lo if lo > 0 else c
+        hi = max(hi, c)
+        lo = min(lo, c)
+        sc = lvl / c
+        out.append([int(num(r[0])), lvl, hi * sc, lo * sc, num(r[2]), num(r[3])])
         prev_c = c
     last_real = 0.0
     for r in reversed(rows):
         if num(r[1]) > 0:
             last_real = num(r[1])
             break
-    if out and last_real > 0 and out[-1] > 0:
-        k = last_real / out[-1]
-        out = [v * k for v in out]
+    if out and last_real > 0 and out[-1][1] > 0:
+        k = last_real / out[-1][1]
+        for b in out:
+            b[1] *= k; b[2] *= k; b[3] *= k
     return out
+
+
+def adj_closes(rows):
+    return [b[1] for b in adj_bars(rows)]
 
 
 def pct_return(closes, n):
@@ -1423,7 +1498,7 @@ def pct_return(closes, n):
     if len(closes) <= n or closes[-1] <= 0 or closes[-1 - n] <= 0:
         return None
     r = (closes[-1] / closes[-1 - n] - 1) * 100
-    return r if abs(r) <= 5000 else None
+    return r if abs(r) <= 20000 else None
 
 
 def tops_for(n):
@@ -1481,12 +1556,13 @@ def tops_for(n):
 
 # ---------------------------------------------------------------- indicators
 def ema_series(vals, n):
-    if not vals:
-        return []
+    """EMA با شروع از میانگین n مقدار اول (None تا قبل از گرم شدن)."""
+    if n <= 0 or len(vals) < n:
+        return [None] * len(vals)
     k = 2.0 / (n + 1)
-    out = [float(vals[0])]
-    for v in vals[1:]:
-        out.append(float(v) * k + out[-1] * (1 - k))
+    out = [None] * (n - 1) + [sum(vals[:n]) / n]
+    for v in vals[n:]:
+        out.append(v * k + out[-1] * (1 - k))
     return out
 
 
@@ -1513,17 +1589,139 @@ def macd_calc(closes):
         return None
     e12 = ema_series(closes, 12)
     e26 = ema_series(closes, 26)
-    line = [a - b for a, b in zip(e12, e26)]
-    sig = ema_series(line, 9)
-    hist = [l - s for l, s in zip(line, sig)]
+    valid = [a - b for a, b in zip(e12, e26) if a is not None and b is not None]
+    if len(valid) < 10:
+        return None
+    sig = ema_series(valid, 9)
+    if sig[-1] is None:
+        return None
+    hist = [l - s for l, s in zip(valid, sig) if s is not None]
+    if len(hist) < 2:
+        return None
     cross = None
-    if len(hist) >= 2:
-        if hist[-2] <= 0 < hist[-1]:
-            cross = "up"
-        elif hist[-2] >= 0 > hist[-1]:
-            cross = "down"
-    return {"macd": line[-1], "signal": sig[-1], "hist": hist[-1], "prev_hist": hist[-2],
+    if hist[-2] <= 0 < hist[-1]:
+        cross = "up"
+    elif hist[-2] >= 0 > hist[-1]:
+        cross = "down"
+    return {"macd": valid[-1], "signal": sig[-1], "hist": hist[-1], "prev_hist": hist[-2],
             "cross": cross, "turn_up": hist[-1] > hist[-2], "turn_down": hist[-1] < hist[-2]}
+
+
+def adx_calc(bars, n=14):
+    """ADX و +DI/-DI به روش وایلدر. bars: [تاریخ، پایانی، سقف، کف، حجم، ارزش]."""
+    if len(bars) < 2 * n + 2:
+        return None
+    trs, plus, minus = [], [], []
+    for i in range(1, len(bars)):
+        h = bars[i][2]; l = bars[i][3]; pc = bars[i - 1][1]
+        ph = bars[i - 1][2]; pl = bars[i - 1][3]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+        up = h - ph
+        dn = pl - l
+        plus.append(up if (up > dn and up > 0) else 0.0)
+        minus.append(dn if (dn > up and dn > 0) else 0.0)
+
+    def smooth(vals):
+        if len(vals) < n:
+            return []
+        out = [sum(vals[:n])]
+        for v in vals[n:]:
+            out.append(out[-1] - out[-1] / n + v)
+        return out
+
+    atr = smooth(trs); sp = smooth(plus); sm = smooth(minus)
+    dxs = []
+    for a, p, m in zip(atr, sp, sm):
+        if a <= 0:
+            continue
+        pdi = 100 * p / a; mdi = 100 * m / a
+        den = pdi + mdi
+        dxs.append(100 * abs(pdi - mdi) / den if den > 0 else 0.0)
+    if len(dxs) < n:
+        return None
+    adx = sum(dxs[:n]) / n
+    for v in dxs[n:]:
+        adx = (adx * (n - 1) + v) / n
+    a = atr[-1]
+    pdi = 100 * sp[-1] / a if a > 0 else 0.0
+    mdi = 100 * sm[-1] / a if a > 0 else 0.0
+    return {"adx": adx, "plus": pdi, "minus": mdi}
+
+
+def mfi_calc(bars, n=14):
+    """شاخص جریان پول (حجم‌وزنی) با قیمت معمول (H+L+C)/3."""
+    if len(bars) < n + 1:
+        return None
+    tp = [(b[2] + b[3] + b[1]) / 3.0 for b in bars]
+    pos = neg = 0.0
+    start = max(1, len(bars) - n)
+    for i in range(start, len(bars)):
+        mf = tp[i] * max(bars[i][4], 0.0)
+        if tp[i] > tp[i - 1]:
+            pos += mf
+        elif tp[i] < tp[i - 1]:
+            neg += mf
+    if pos + neg <= 0:
+        return 50.0
+    return 100.0 * pos / (pos + neg)
+
+
+def bollinger_calc(closes, n=20, k=2.0):
+    if len(closes) < n:
+        return None
+    w = closes[-n:]
+    mid = sum(w) / n
+    var = sum((x - mid) ** 2 for x in w) / n
+    sd = math.sqrt(max(var, 0.0))
+    up = mid + k * sd; lo = mid - k * sd
+    bw = ((up - lo) / mid * 100.0) if mid > 0 else 0.0
+    pct = ((closes[-1] - lo) / (up - lo)) if up > lo else 0.5
+    bw_hist = []
+    cs = [0.0]; cs2 = [0.0]
+    for x in closes:
+        cs.append(cs[-1] + x); cs2.append(cs2[-1] + x * x)
+    for end in range(n, len(closes) + 1):
+        m = (cs[end] - cs[end - n]) / n
+        v = max((cs2[end] - cs2[end - n]) / n - m * m, 0.0)
+        bw_hist.append(2 * k * math.sqrt(v) / m * 100.0 if m > 0 else 0.0)
+    squeeze = False
+    if len(bw_hist) >= 60:
+        recent = sorted(bw_hist[-120:])
+        squeeze = bw_hist[-1] <= recent[max(0, int(len(recent) * 0.2) - 1)]
+    return {"up": up, "mid": mid, "lo": lo, "pct": pct, "width": bw, "squeeze": squeeze}
+
+
+def atr_calc(bars, n=14):
+    if len(bars) < n + 1:
+        return None
+    trs = []
+    for i in range(1, len(bars)):
+        h = bars[i][2]; l = bars[i][3]; pc = bars[i - 1][1]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    atr = sum(trs[:n]) / n
+    for v in trs[n:]:
+        atr = (atr * (n - 1) + v) / n
+    return atr
+
+
+def ichimoku_calc(bars):
+    if len(bars) < 52:
+        return None
+    def hl(w):
+        return (max(b[2] for b in w) + min(b[3] for b in w)) / 2.0
+    tenkan = hl(bars[-9:])
+    kijun = hl(bars[-26:])
+    res = {"tenkan": tenkan, "kijun": kijun, "spanA": None, "spanB": None,
+           "pos": "—", "tk": "صعودی" if tenkan > kijun else "نزولی"}
+    if len(bars) >= 78:
+        past = bars[:-26]
+        spanA = (hl(past[-9:]) + hl(past[-26:])) / 2.0
+        spanB = hl(past[-52:])
+        top = max(spanA, spanB); bot = min(spanA, spanB)
+        c = bars[-1][1]
+        pos = "بالای ابر" if c > top else ("زیر ابر" if c < bot else "داخل ابر")
+        res.update(spanA=spanA, spanB=spanB, pos=pos)
+    return res
 
 
 def zone_of(rsi, macd):
@@ -1540,37 +1738,134 @@ def zone_of(rsi, macd):
     return "اشباع خرید"
 
 
-def ind_record(closes, price):
+def ind_record(bars, price):
+    closes = [b[1] for b in bars]
+    n = len(closes)
     r = rsi_calc(closes, 14)
     m = macd_calc(closes)
-    zone = zone_of(r, m)
-    return {"rsi": round(r, 1) if r is not None else None, "zone": zone,
-            "macd": round(m["macd"], 2) if m else None,
-            "signal": round(m["signal"], 2) if m else None,
-            "hist": round(m["hist"], 2) if m else None,
-            "cross": m["cross"] if m else None,
-            "turn_up": bool(m["turn_up"]) if m else False,
-            "turn_down": bool(m["turn_down"]) if m else False,
-            "price": price}
+    adx = adx_calc(bars, 14)
+    mfi = mfi_calc(bars, 14)
+    bb = bollinger_calc(closes, 20, 2.0)
+    atr = atr_calc(bars, 14)
+    ichi = ichimoku_calc(bars)
+    e20s = ema_series(closes, 20)
+    e50s = ema_series(closes, 50)
+    e200s = ema_series(closes, 200)
+    e20 = e20s[-1] if e20s else None
+    e50 = e50s[-1] if e50s else None
+    e200 = e200s[-1] if e200s else None
+    c = closes[-1] if closes else 0.0
+    ema_cross = None
+    if n >= 52 and None not in (e20s[-1], e20s[-2], e50s[-1], e50s[-2]):
+        if e20s[-2] <= e50s[-2] and e20s[-1] > e50s[-1]:
+            ema_cross = "up"
+        elif e20s[-2] >= e50s[-2] and e20s[-1] < e50s[-1]:
+            ema_cross = "down"
+    if e20 and e50:
+        if e200:
+            ema_align = "صعودی" if c > e20 > e50 > e200 else ("نزولی" if c < e20 < e50 < e200 else "مختلط")
+        else:
+            ema_align = "صعودی" if c > e20 > e50 else ("نزولی" if c < e20 < e50 else "مختلط")
+    else:
+        ema_align = "—"
+    raw = 0; maxv = 0
+    if e200:
+        maxv += 2; raw += 2 if c > e200 else -2
+    if e20 and e50:
+        maxv += 1; raw += 1 if e20 > e50 else -1
+        if e200:
+            maxv += 1; raw += 1 if e50 > e200 else -1
+    if adx:
+        maxv += 2
+        if adx["adx"] >= 20:
+            raw += 2 if adx["plus"] > adx["minus"] else -2
+    if m:
+        maxv += 1; raw += 1 if m["hist"] > 0 else -1
+    if mfi is not None:
+        maxv += 1; raw += 1 if mfi >= 50 else -1
+    if r is not None:
+        maxv += 1
+        if 50 <= r <= 75:
+            raw += 1
+        elif 30 < r < 50:
+            raw -= 1
+    score = int(round(50 + (raw / maxv * 50))) if maxv else 50
+    if score >= 75:
+        trend = "صعودی قوی"
+    elif score >= 58:
+        trend = "صعودی"
+    elif score <= 25:
+        trend = "نزولی قوی"
+    elif score <= 42:
+        trend = "نزولی"
+    else:
+        trend = "خنثی"
+    return {
+        "rsi": round(r, 1) if r is not None else None, "zone": zone_of(r, m),
+        "macd": round(m["macd"], 2) if m else None,
+        "signal": round(m["signal"], 2) if m else None,
+        "hist": round(m["hist"], 2) if m else None,
+        "cross": m["cross"] if m else None,
+        "turn_up": bool(m["turn_up"]) if m else False,
+        "turn_down": bool(m["turn_down"]) if m else False,
+        "adx": round(adx["adx"], 1) if adx else None,
+        "di_plus": round(adx["plus"], 1) if adx else None,
+        "di_minus": round(adx["minus"], 1) if adx else None,
+        "mfi": round(mfi, 1) if mfi is not None else None,
+        "bb_up": round(bb["up"], 2) if bb else None,
+        "bb_mid": round(bb["mid"], 2) if bb else None,
+        "bb_lo": round(bb["lo"], 2) if bb else None,
+        "bb_pct": round(bb["pct"], 2) if bb else None,
+        "bb_width": round(bb["width"], 2) if bb else None,
+        "bb_squeeze": bool(bb["squeeze"]) if bb else False,
+        "ema20": round(e20, 2) if e20 else None,
+        "ema50": round(e50, 2) if e50 else None,
+        "ema200": round(e200, 2) if e200 else None,
+        "ema_cross": ema_cross, "ema_align": ema_align,
+        "atr": round(atr, 2) if atr else None,
+        "atr_pct": round(atr / c * 100, 2) if (atr and c > 0) else None,
+        "ichi_pos": ichi["pos"] if ichi else None,
+        "ichi_tk": ichi["tk"] if ichi else None,
+        "trend": trend, "score": score,
+        "price": price,
+    }
+
+
+def _week_start(dt):
+    """شنبهٔ همان هفتهٔ معاملاتی ایران."""
+    return dt - timedelta(days=(dt.weekday() - 5) % 7)
+
+
+def weekly_bars(rows):
+    bars = adj_bars(rows)
+    out = []
+    cur_key = None
+    cur = None
+    for b in bars:
+        try:
+            de = int(b[0])
+            dt = datetime.strptime(str(de), "%Y%m%d").date()
+        except Exception:
+            continue
+        key = _week_start(dt)
+        if key != cur_key:
+            if cur is not None:
+                out.append(cur)
+            cur = [int(key.strftime("%Y%m%d")), b[1], b[2], b[3], b[4], b[5]]
+            cur_key = key
+        else:
+            cur[1] = b[1]
+            cur[2] = max(cur[2], b[2])
+            cur[3] = min(cur[3], b[3])
+            cur[4] += b[4]
+            cur[5] += b[5]
+    if cur is not None:
+        out.append(cur)
+    return out
 
 
 def weekly_closes(rows):
-    cl = adj_closes(rows)
-    out = []
-    last_key = None
-    for r, c in zip(rows, cl):
-        try:
-            if num(r[1]) <= 0 or c <= 0:
-                continue
-            dt = datetime.strptime(str(int(r[0])), "%Y%m%d").date()
-            key = dt.isocalendar()[:2]
-            if key != last_key:
-                out.append(c); last_key = key
-            else:
-                out[-1] = c
-        except Exception:
-            continue
-    return out
+    return [b[1] for b in weekly_bars(rows)]
 
 
 def indicators_all():
@@ -1579,21 +1874,21 @@ def indicators_all():
     for code, rows in hist.items():
         if not rows or len(rows) < 20:
             continue
-        closes = [c for c in adj_closes(rows) if c > 0]
-        if len(closes) < 20:
+        bars = adj_bars(rows)
+        if len(bars) < 20:
             continue
         sym, name = names.get(code, (code, code))
-        price = closes[-1]
-        rec = ind_record(closes, price)
+        price = bars[-1][1]
+        rec = ind_record(bars, price)
         rec.update(code=code, sym=sym, name=name)
         daily.append(rec)
-        wc = weekly_closes(rows)
-        if len(wc) >= 15:
-            wrec = ind_record(wc, price)
+        wb = weekly_bars(rows)
+        if len(wb) >= 20:
+            wrec = ind_record(wb, price)
             wrec.update(code=code, sym=sym, name=name)
             weekly.append(wrec)
-    daily.sort(key=lambda x: (x["rsi"] is None, x["rsi"] if x["rsi"] is not None else 999))
-    weekly.sort(key=lambda x: (x["rsi"] is None, x["rsi"] if x["rsi"] is not None else 999))
+    daily.sort(key=lambda x: (-x["score"], x["rsi"] if x["rsi"] is not None else 999))
+    weekly.sort(key=lambda x: (-x["score"], x["rsi"] if x["rsi"] is not None else 999))
     return {"daily": daily, "weekly": weekly, "updated": now_tehran().strftime("%H:%M:%S"),
             "hist_count": len(hist), "prep": prep_public()}
 
@@ -1606,19 +1901,15 @@ def symbol_detail(code):
         return None
     with LOCK:
         d = (STATE.get("day") or {}).get(code) or {}
-        srow = None
-        for s in (STATE.get("smart_rows") or []):
-            if s.get("code") == code:
-                srow = s; break
     sym, name = names.get(code, (d.get("sym", ""), d.get("name", "")))
-    acl = adj_closes(rows)
-    closes = [c for c in acl if c > 0]
+    bars = adj_bars(rows)
+    closes = [b[1] for b in bars]
     price = num(d.get("price")) or (closes[-1] if closes else 0)
-    ind_d = ind_record(closes, price) if len(closes) >= 20 else None
-    wc = weekly_closes(rows)
-    ind_w = ind_record(wc, price) if len(wc) >= 15 else None
+    ind_d = ind_record(bars, price) if len(closes) >= 20 else None
+    wb = weekly_bars(rows)
+    ind_w = ind_record(wb, price) if len(wb) >= 20 else None
     def ret(days):
-        r = pct_return(acl, days)
+        r = pct_return(closes, days)
         return round(r, 2) if r is not None else None
     net_today = None
     with LOCK:
