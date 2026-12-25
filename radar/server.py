@@ -133,7 +133,12 @@ PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0, "ok_a
         "day": "", "msg": "", "started": None, "finished": None}
 PREP_RUNNING = [False]
 AVG_CACHE = {"day": "", "avg": {}}
-TOPS_CACHE = {}
+DATA_VER = [0]       # با هر به‌روزرسانی پایگاه‌دادهٔ تاریخچه زیاد می‌شود
+ROWS_CACHE = {"ver": -1, "hist": None, "names": None, "ct": None, "ctnames": None, "adj": None}
+TOPS_CACHE = {}       # n -> (ver, ts, result)
+TOPS_TTL = 12.0       # ثانیه
+IND_CACHE = {"ver": -1, "ts": 0.0, "data": None}
+IND_TTL = 45.0        # ثانیه
 CFG = dict(DEFAULTS)
 SETTINGS_LOADED = [False]
 
@@ -1032,8 +1037,7 @@ def prefetch_worker(force=False):
                          "err_hist": err_h, "err_ct": err_c, "err_adj": err_a,
                          "day": today, "ver": PREP_VER, "msg": msg,
                          "started": started, "finished": time.time()})
-            TOPS_CACHE.clear()
-            AVG_CACHE["day"] = ""
+        invalidate_analysis(db_changed=True)
         kv_set("prep", dict(PREP))
         kv_set("prep_day", today)
         UNIVERSE_SAVE(univ)
@@ -1435,50 +1439,64 @@ def monitor_loop():
 
 
 # ---------------------------------------------------------------- history queries / analysis
-def load_hist_all():
-    out = {}
-    names = {}
+def _rows_cache_valid():
+    return ROWS_CACHE["hist"] is not None and ROWS_CACHE["ver"] == DATA_VER[0]
+
+
+def invalidate_analysis(db_changed=False):
+    """کش محاسبه‌ها را پاک می‌کند؛ db_changed یعنی ردیف‌های پایگاه‌داده هم عوض شده‌اند."""
+    with LOCK:
+        if db_changed:
+            DATA_VER[0] += 1
+            ROWS_CACHE["hist"] = None
+        TOPS_CACHE.clear()
+        IND_CACHE["data"] = None
+        IND_CACHE["ver"] = -1
+        AVG_CACHE["day"] = ""
+
+
+def _load_rows_all():
+    if _rows_cache_valid():
+        return ROWS_CACHE
+    hist, names, ct, ctnames, adj = {}, {}, {}, {}, {}
     try:
         with db() as con:
             for code, sym, name, rows in con.execute("SELECT code,sym,name,rows FROM hist"):
                 try:
-                    out[code] = json.loads(rows)
+                    hist[code] = json.loads(rows)
                 except Exception:
-                    out[code] = []
+                    hist[code] = []
                 names[code] = (sym, name)
+            for code, sym, name, rows in con.execute("SELECT code,sym,name,rows FROM cthist"):
+                try:
+                    ct[code] = json.loads(rows)
+                except Exception:
+                    ct[code] = []
+                ctnames[code] = (sym, name)
+            for code, ev in con.execute("SELECT code,events FROM adjust"):
+                try:
+                    adj[code] = json.loads(ev)
+                except Exception:
+                    adj[code] = []
     except Exception:
         pass
-    return out, names
+    ROWS_CACHE.update(ver=DATA_VER[0], hist=hist, names=names, ct=ct, ctnames=ctnames, adj=adj)
+    return ROWS_CACHE
+
+
+def load_hist_all():
+    c = _load_rows_all()
+    return dict(c["hist"]), dict(c["names"])
 
 
 def load_ct_all():
-    out = {}
-    names = {}
-    try:
-        with db() as con:
-            for code, sym, name, rows in con.execute("SELECT code,sym,name,rows FROM cthist"):
-                try:
-                    out[code] = json.loads(rows)
-                except Exception:
-                    out[code] = []
-                names[code] = (sym, name)
-    except Exception:
-        pass
-    return out, names
+    c = _load_rows_all()
+    return dict(c["ct"]), dict(c["ctnames"])
 
 
 def load_adj_all():
-    out = {}
-    try:
-        with db() as con:
-            for code, ev in con.execute("SELECT code,events FROM adjust"):
-                try:
-                    out[code] = json.loads(ev)
-                except Exception:
-                    out[code] = []
-    except Exception:
-        pass
-    return out
+    c = _load_rows_all()
+    return dict(c["adj"])
 
 
 def get_avg30():
@@ -1518,7 +1536,8 @@ def merged_series():
         if de <= 0:
             continue
         names[code] = (d.get("sym", ""), d.get("name", ""))
-        rows = hist.setdefault(code, [])
+        rows = list(hist.get(code) or [])
+        hist[code] = rows
         vol = num(d.get("vol"))
         val = num(d.get("val"))
         close = num(d.get("close")) or num(d.get("price"))
@@ -1536,7 +1555,8 @@ def merged_series():
                         yest or (num(old[4]) if len(old) > 4 else 0),
                         max(hi, old_hi) or close, new_lo]
         if d.get("ct") and d.get("net_i_val") is not None:
-            crows = cth.setdefault(code, [])
+            crows = list(cth.get(code) or [])
+            cth[code] = crows
             live_ct = (num(d.get("bi_v")) + num(d.get("si_v"))) > 0
             if not live_ct:
                 continue
@@ -1660,6 +1680,19 @@ def window_slice(bars, days):
 
 
 def tops_for(n):
+    # کش کوتاه‌مدت: هر بازه یک بار در هر چند ثانیه حساب می‌شود
+    with LOCK:
+        ver = DATA_VER[0]
+        hit = TOPS_CACHE.get(n)
+        if hit and hit[0] == ver and time.time() - hit[1] < TOPS_TTL:
+            return hit[2]
+    res = _tops_compute(n)
+    with LOCK:
+        TOPS_CACHE[n] = (DATA_VER[0], time.time(), res)
+    return res
+
+
+def _tops_compute(n):
     hist, cth, names = merged_series()
     adjs = load_adj_all()
     out = {"volume": [], "inflow": [], "outflow": [], "gainers": [], "losers": []}
@@ -2043,6 +2076,17 @@ def weekly_closes(rows, events=None):
 
 
 def indicators_all():
+    with LOCK:
+        if (IND_CACHE["data"] is not None and IND_CACHE["ver"] == DATA_VER[0]
+                and time.time() - IND_CACHE["ts"] < IND_TTL):
+            return IND_CACHE["data"]
+    res = _indicators_compute()
+    with LOCK:
+        IND_CACHE.update(ver=DATA_VER[0], ts=time.time(), data=res)
+    return res
+
+
+def _indicators_compute():
     hist, cth, names = merged_series()
     adjs = load_adj_all()
     daily, weekly = [], []
