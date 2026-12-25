@@ -63,12 +63,26 @@ def fetch_clienttype(timeout=25):
             bi_c=_num(it.get("buy_CountI")), si_c=_num(it.get("sell_CountI")),
             bn_c=_num(it.get("buy_CountN")), sn_c=_num(it.get("sell_CountN"))))
     return out
+_MARKET_Q = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
+             "&withBestLimits=false&hEven=0&RefID=0" +
+             "".join(f"&paperTypes%5B{i}%5D={i + 1}" for i in range(9)))
+
+
+def _row_ok(sym, close, d, vol):
+    """رد ردیف‌های نامعتبر (قیمت صفر، درصد جهش غیرممکن، حجم منفی)."""
+    if not _main_ok(sym) or close <= 0:
+        return False
+    try:
+        return abs(float(d or 0)) <= 15 and 0 <= float(vol or 0) <= 2e11
+    except Exception:
+        return False
+
+
 def fetch_market(timeout=25):
     DATA.mkdir(parents=True, exist_ok=True)
     diag = []
     try:
-        d = _get(CDN + "/ClosingPrice/GetMarketWatch?market=0&withBestLimits=false"
-                       "&hEven=0&RefID=0", timeout)
+        d = _get(CDN + _MARKET_Q, timeout)
         items = d.get("marketwatch") or d.get("marketWatch") or []
         diag.append(f"cdn watch {len(items)}")
         rows = []
@@ -79,12 +93,14 @@ def fetch_market(timeout=25):
             yest = _num(it.get("priceYesterday")) or close
             if close <= 0: continue
             vol = _num(it.get("qTotTran5J")); val = _num(it.get("qTotCap"))
+            dd = round((close / yest - 1) * 100, 2) if yest else 0.0
+            if abs(dd) > 15 or vol < 0 or vol > 2e11: continue
             pmax = _num(it.get("pMax") or it.get("priceMax"))
             pmin = _num(it.get("pMin") or it.get("priceMin"))
             q = "buy" if (pmax and last >= pmax) else ("sell" if (pmin and last <= pmin) else None)
             rows.append(dict(sym=sym, name=(it.get("lVal30") or sym).strip(),
                 price=close, last=last,
-                d=round((close/yest-1)*100, 2) if yest else 0.0,
+                d=dd,
                 last_d=round((last/yest-1)*100, 2) if yest else 0.0,
                 vol=round(vol/1e6, 2), value_b=round(val/1e9, 2),
                 sector=(it.get("lSecVal") or "").strip(),
@@ -146,7 +162,7 @@ def _split_old_history(text):
     return out
 
 
-def fetch_history(code, count=400, timeout=20):
+def fetch_history(code, count=1200, timeout=20):
     """تاریخچهٔ روزانه با OHLC.
     ردیف: [date, close, vol, open, high, low, last, value, trades]
     (سه ستون اول برای سازگاری با نسخهٔ قبل حفظ شده است)"""
@@ -198,18 +214,34 @@ def fetch_histories(pairs, workers=6, on_progress=None):
     PH.write_text(json.dumps(ph, ensure_ascii=False))
     return ph
 def fetch_search(q, timeout=15):
-    try:
-        d = _get(CDN + f"/Instrument/GetInstrumentSearch/{q}", timeout)
-        items = d.get("instrumentSearch") or []
-    except Exception:
+    """جستجوی نماد در TSETMC. اگر نمایش با فاصله (مثل «کی بی سی») جواب نداد، بدون فاصله هم امتحان می‌شود."""
+    from urllib.parse import quote
+    q = (q or "").strip().replace("ك", "ک").replace("ي", "ی").replace("ى", "ی")
+    if not q:
         return []
-    out = []
-    for i in items:
-        sym = (i.get("lVal18AFC") or "").strip()
-        if not _main_ok(sym): continue
-        out.append(dict(sym=sym, name=(i.get("lVal30") or sym).strip(),
-                        code=str(i.get("insCode") or ""),
-                        sector=(i.get("lSecVal") or "").strip()))
+    tries = [q]
+    nq = "".join(q.split())
+    if nq != q:
+        tries.append(nq)
+    out, seen = [], set()
+    for tq in tries:
+        try:
+            d = _get(CDN + f"/Instrument/GetInstrumentSearch/{quote(tq)}", timeout)
+            items = d.get("instrumentSearch") or []
+        except Exception:
+            items = []
+        for i in items:
+            if not isinstance(i, dict):
+                continue
+            sym = (i.get("lVal18AFC") or "").strip()
+            if not _main_ok(sym) or sym in seen:
+                continue
+            seen.add(sym)
+            out.append(dict(sym=sym, name=(i.get("lVal30") or sym).strip(),
+                            code=str(i.get("insCode") or ""),
+                            sector=(i.get("lSecVal") or "").strip()))
+        if out:
+            break
     return out
 def fetch_adjustments(code, timeout=20):
     """رویدادهای تعدیل: GetPriceAdjustList (سود نقدی/سایر) + GetInstrumentShareChange (افزایش سرمایه).
@@ -357,9 +389,51 @@ def fetch_option_chain(market=0, timeout=20):
     return out
 
 
-def fetch_codal(code, n=50, timeout=20):
-    """اطلاعیه‌های کدال یک نماد از پروکسی TSETMC (GetPreparedDataByInsCode).
-    فیلدها با تحمل کلیدهای مختلف استخراج می‌شوند."""
+def _codal_search(sym, letter_type=None, timeout=20):
+    """جستجوی اطلاعیه‌ها در API عمومی کدال (search.codal.ir).
+    خروجی: list[dict(title, date, link)]. در خطا خالی برمی‌گردد."""
+    from urllib.parse import quote
+    url = "https://search.codal.ir/api/search/v2/q?Symbol=" + quote(sym) + "&PageNumber=1&PageSize=50"
+    if letter_type is not None:
+        url += f"&LetterType={letter_type}"
+    try:
+        with httpx.Client(headers={**HDR, "Accept": "application/json"}, timeout=timeout,
+                          follow_redirects=True, verify=False) as c:
+            r = c.get(url)
+            r.raise_for_status()
+            d = r.json()
+    except Exception:
+        return []
+    out = []
+    for it in (d.get("Letters") or []):
+        if not isinstance(it, dict):
+            continue
+        title = (it.get("Title") or "").strip()
+        if not title:
+            continue
+        date = str(it.get("PublishDateTime") or it.get("SentDateTime") or "").strip()
+        u = (it.get("Url") or "").strip()
+        link = ("https://www.codal.ir" + u) if u.startswith("/") else u
+        out.append(dict(title=title, date=date, link=link, letter_type=str(it.get("LetterType") or "")))
+    return out
+
+
+def fetch_codal(code, n=50, timeout=20, sym=""):
+    """اطلاعیه‌های کدال یک نماد.
+    ۱) API عمومی کدال (جستجو با نماد؛ شامل گزارش‌های ماهانه LetterType=58)
+    ۲) پروکسی TSETMC (GetPreparedDataByInsCode) به‌عنوان پشتیبان.
+    خروجی: list[dict(title, date, link)]."""
+    if sym:
+        out, seen = [], set()
+        for lt in (None, 58):
+            for it in _codal_search(sym, lt, timeout):
+                k = (it.get("title"), it.get("date"))
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append(it)
+        if out:
+            return out
     try:
         d = _get(CDN + f"/Codal/GetPreparedDataByInsCode/{n}/{code}", timeout)
     except Exception:
@@ -400,60 +474,80 @@ def fetch_crypto(timeout=15):
         except Exception:
             pass
     return out
+_OLD_COLS = ["ins_code", "isin", "l18", "l30", "heven", "pf", "pc", "pl", "tno", "tvol", "tval",
+             "pmin", "pmax", "py", "eps", "bvol", "visitcount", "flow", "cs", "tmax", "tmin", "z",
+             "yval", "predtran", "buyop", "cgrvalcot"]
+
+
 def _rows(text):
-    t = text.replace("\r", "").strip()
+    """پارس دیده‌بان: JSON کدهای CDN یا متن قدیمی MarketWatchPlus.
+    قالب قدیمی: بخش‌ها با '@' جدا می‌شوند و بخش سوم (inst_prices) ردیف‌ها با ';' و ستون‌ها با ','.
+    ستون‌ها: ins_code, isin, l18(نماد), l30(نام), heven, pf(اولین), pc(پایانی), pl(آخرین),
+    tno(تعداد), tvol(حجم), tval(ارزش), pmin, pmax, py(دیروز), ... (۲۳ یا ۲۶ ستون).
+    هیچ عددی حدس زده نمی‌شود؛ ردیف ناخوانا یا نامعتبر کنار گذاشته می‌شود."""
+    t = (text or "").replace("\r", "").strip()
+    if not t:
+        return []
     if t[:1] in "[{":
-        try: d = json.loads(t)
-        except Exception: return []
+        try:
+            d = json.loads(t)
+        except Exception:
+            return []
         items = d if isinstance(d, list) else (d.get("marketwatch") or d.get("data") or [])
         out = []
         for it in items:
-            if not isinstance(it, dict): continue
+            if not isinstance(it, dict):
+                continue
             sym = (it.get("lVal18AFC") or it.get("symbol") or "").strip()
-            if not _main_ok(sym): continue
             close = _num(it.get("pClosing") or it.get("price") or 0)
-            if close <= 0: continue
+            if close <= 0:
+                continue
             yest = _num(it.get("priceYesterday")) or close
-            out.append(dict(sym=sym, name=(it.get("lVal30") or sym).strip(),
-                price=close, last=_num(it.get("pDrCotVal")) or close,
-                d=round((close/yest-1)*100, 2) if yest else 0.0,
-                vol=round(_num(it.get("qTotTran5J") or it.get("vol") or 0)/1e6, 2),
-                sector=(it.get("lSecVal") or "").strip(),
-                code=str(it.get("insCode") or "")))
+            dd = round((close / yest - 1) * 100, 2) if yest else 0.0
+            vol_m = _num(it.get("qTotTran5J") or it.get("vol") or 0) / 1e6
+            if not _row_ok(sym, close, dd, vol_m):
+                continue
+            out.append(dict(sym=sym, name=(it.get("lVal30") or sym).strip(), price=close,
+                            last=_num(it.get("pDrCotVal")) or close, d=dd,
+                            vol=round(vol_m, 2), value_b=round(_num(it.get("qTotCap")) / 1e9, 2),
+                            sector=(it.get("lSecVal") or "").strip(),
+                            code=str(it.get("insCode") or "")))
         return out
-    best, bs = None, -1
-    for rs in ["@", ";", "\n"]:
-        chunks = t.split(rs)
-        if len(chunks) < 5: continue
-        for fs in [",", ";"]:
-            if fs == rs: continue
-            good = 0
-            for c in chunks[:500]:
-                f = c.split(fs)
-                if len(f) < 10: continue
-                if not any(_fa_ok(x.strip()) for x in f): continue
-                nums = [_num(x) for x in f if x and all(ch in "0123456789.-" for ch in x)]
-                if any(50 < v < 5_000_000 for v in nums): good += 1
-            if good > bs: bs, best = good, (rs, fs)
-    if not best: return []
-    rs, fs = best
+    parts = t.split("@")
+    if len(parts) < 3:
+        return []
+    inst = parts[2].strip()
+    if not inst:
+        return []
     out = []
-    for r in t.split(rs):
-        f = [x.strip() for x in r.split(fs)]
-        if len(f) < 10: continue
-        pers = [x for x in f if any("\u0600" <= c <= "\u06FF" for c in x)]
-        sym = next((x for x in pers if _fa_ok(x)), None)
-        if not sym or not _main_ok(sym): continue
-        name = next((x for x in pers if x != sym and len(x) > 3), sym)
-        nums = [_num(x) for x in f if x and all(ch in "0123456789.-" for ch in x)]
-        price = next((v for v in nums if 50 < v < 5_000_000), 0)
-        if not price: continue
-        vol = next((v for v in nums if v > 10000), 0)
-        d = next((v for v in nums if -7 <= v <= 7 and v not in (0, price)), 0)
-        code = next((x for x in f if x.isdigit() and len(x) >= 10), "")
-        out.append(dict(sym=sym, name=name, price=price, last=price, d=d,
-                        vol=round(vol/1e6, 2), code=code))
+    for r in inst.split(";"):
+        f = r.split(",")
+        if len(f) < 14:
+            continue
+        d = dict(zip(_OLD_COLS, f))
+        sym = (d.get("l18") or "").strip()
+        close = _num(d.get("pc"))
+        last = _num(d.get("pl")) or close
+        yest = _num(d.get("py")) or close
+        if close <= 0:
+            continue
+        dd = round((close / yest - 1) * 100, 2) if yest else 0.0
+        vol_m = _num(d.get("tvol")) / 1e6
+        if not _row_ok(sym, close, dd, vol_m):
+            continue
+        pmax = _num(d.get("pmax")); pmin = _num(d.get("pmin"))
+        q = "buy" if (pmax and last >= pmax) else ("sell" if (pmin and last <= pmin) else None)
+        out.append(dict(sym=sym, name=(d.get("l30") or sym).strip(), price=close, last=last,
+                        d=dd, last_d=round((last / yest - 1) * 100, 2) if yest else 0.0,
+                        vol=round(vol_m, 2), value_b=round(_num(d.get("tval")) / 1e9, 2),
+                        sector="", code=str(d.get("ins_code") or ""), q=q,
+                        trades=_num(d.get("tno")), eps=_num(d.get("eps")),
+                        mflow=_num(d.get("flow")), nav=_num(d.get("predtran")),
+                        base_vol=_num(d.get("bvol")), open=_num(d.get("pf")),
+                        high=pmax, low=pmin))
     return out
+
+
 def _finalize(rows):
     hist = {}
     if HIST.exists():
@@ -467,12 +561,20 @@ def _finalize(rows):
         vals = [v for v in vals if v > 0]
         x["avg"] = round(sum(vals)/len(vals), 2) if vals else x["vol"]
     HIST.write_text(json.dumps(hist, ensure_ascii=False))
-    CACHE.write_text(json.dumps({"ts": time.time(), "rows": rows}, ensure_ascii=False))
+    CACHE.write_text(json.dumps({"v": 2, "ts": time.time(), "rows": rows}, ensure_ascii=False))
     return rows
 def cached():
+    """فقط کش جدید و معتبر (نسخهٔ ۲). کش قدیمی/خراب نادیده گرفته می‌شود تا دادهٔ ساختگی نمایش داده نشود."""
     try:
         d = json.loads(CACHE.read_text())
-        return d.get("rows") or [], d.get("ts", 0)
+        if d.get("v") != 2:
+            return [], 0
+        rows = [r for r in (d.get("rows") or [])
+                if isinstance(r, dict) and r.get("sym") and (r.get("price") or 0) > 0
+                and "value_b" in r and abs(r.get("d") or 0) <= 15]
+        if len(rows) < 20:
+            return [], 0
+        return rows, d.get("ts", 0)
     except Exception:
         return [], 0
 
@@ -495,10 +597,11 @@ def selfcheck(timeout=8):
         with httpx.Client(headers=HDR, timeout=timeout, follow_redirects=True, verify=False) as c:
             r = c.get(url); r.raise_for_status(); return r
     def mk_watch():
-        d = cdn("/ClosingPrice/GetMarketWatch?market=0&withBestLimits=false&hEven=0&RefID=0").json()
+        d = cdn(_MARKET_Q).json()
         n = len(d.get("marketwatch") or [])
         if n < 50: return f"ERR فقط {n} ردیف"
-        return f"{n} نماد"
+        ok = len(_rows(json.dumps(d, ensure_ascii=False)))
+        return f"{n} نماد ({ok} معتبر)"
     def c_type():
         d = cdn("/ClientType/GetClientTypeAll").json()
         return f"{len(d.get('clientTypeAllDto') or [])} ردیف"
@@ -536,6 +639,10 @@ def selfcheck(timeout=8):
     def srch():
         d = cdn("/Instrument/GetInstrumentSearch/\u062e\u0648\u062f\u0631\u0648").json()
         return f"{len(d.get('instrumentSearch') or [])} نتیجه"
+    def codal_s():
+        r = _codal_search("\u062e\u0648\u062f\u0631\u0648", timeout=timeout)
+        if not r: return "ERR خالی یا مسدود"
+        return f"{len(r)} اطلاعیه (جستجوی کدال)"
     def old_hist():
         r = old(f"https://old.tsetmc.com/tsev2/data/InstTradeHistory.aspx?i={OWN}&Top=5&A=0")
         row = r.text.replace("\r", "").split(";")[0]
@@ -557,7 +664,8 @@ def selfcheck(timeout=8):
         ("CDN تاریخچهٔ روزانه (خودرو)", hist), ("CDN تعدیل قیمت (PriceAdjust)", adj),
         ("CDN اطلاعات قیمت (ClosingPriceInfo)", info), ("CDN عمق بازار (BestLimits)", lim),
         ("CDN زنجیرهٔ اختیار", opt), ("CDN کدال (اطلاعیه‌ها)", codal),
-        ("CDN جستجو", srch), ("old تاریخچه (InstTradeHistory)", old_hist),
+        ("CDN جستجو", srch), ("جستجوی کدال (search.codal.ir)", codal_s),
+        ("old تاریخچه (InstTradeHistory)", old_hist),
         ("old دیده‌بان (MarketWatchPlus)", old_watch), ("طلا از tgju", tgju), ("رمزارز (CoinGecko)", cg),
     ]
     res = [None] * len(tests)

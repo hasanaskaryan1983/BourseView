@@ -195,6 +195,19 @@ class Advanced:
             return self.GREEN if v > 0.1 else (self.RED if v < -0.1 else self.TXT2)
         return self.BLUE
 
+    def _layer_candidates(self, layer, stocks):
+        out = []
+        for s in stocks:
+            v = self._layer_val(s, layer)
+            if layer in ("power", "flow") and not (s.get("bi_c") or s.get("si_c") or s.get("flow")):
+                continue
+            if layer == "ratio" and not (s.get("avg") or 0):
+                continue
+            if layer == "week" and self.real_ret(s["sym"], "1w") is None:
+                continue
+            out.append((s, v))
+        return out
+
     def map_view(self):
         S = self.S
         layer = S.get("map_layer") or "chg"
@@ -202,29 +215,53 @@ class Advanced:
             self.pill(lab, layer == k, self.BLUE, lambda e, k=k: (S.update(map_layer=k), self.render()))
             for k, lab in MAP_LAYERS])]
         stocks = [s for s in S["stocks"] if s.get("price") and self.is_main(s)]
-        stocks = sorted(stocks, key=lambda s: (s["price"] * s.get("vol", 0)), reverse=True)[:54]
+        cands = self._layer_candidates(layer, stocks)
+        if layer in ("power", "flow", "pressure"):
+            cands.sort(key=lambda t: abs(t[1]), reverse=True)
+        else:
+            cands.sort(key=lambda t: t[1], reverse=True)
+        top = cands[:42]
         if not stocks:
-            out.append(ft.Text("داده‌ای برای نقشه نیست", size=11, color=self.TXT2))
-            return ft.ListView(expand=True, spacing=8, controls=out)
-        maxval = max((s["price"] * s.get("vol", 0)) for s in stocks) or 1
+            out.append(ft.Text("داده‌ای برای نقشه نیست. ابتدا دادهٔ بازار را به‌روز کن.", size=11, color=self.TXT2))
+            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+        if not top:
+            msg = ("دادهٔ حقیقی/حقوقی هنوز نرسیده؛ چند لحظه بعد دوباره نگاه کن." if layer in ("power", "flow", "pressure")
+                   else "برای این لایه تاریخچهٔ کافی موجود نیست.")
+            out.append(ft.Container(padding=14, border_radius=14, bgcolor=self.SURF,
+                                    border=ft.Border.all(1, self.LINE),
+                                    content=ft.Text(msg, size=11, color=self.TXT2)))
+            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+        out.append(ft.Container(padding=10, border_radius=14, bgcolor=self.SURF,
+                                border=ft.Border.all(1, self.LINE),
+                                content=ft.Row(rtl=True, spacing=6, controls=[
+                                    ft.Text(f"نقشهٔ بازار — {dict(MAP_LAYERS).get(layer, layer)}",
+                                            size=12, color=self.TXT, weight=ft.FontWeight.BOLD, expand=True),
+                                    self.chip(f"{self.fa(len(top))} نماد برتر", self.BLUE)])))
+        maxabs = max((abs(v) for _s, v in top), default=1) or 1
+        try:
+            pw = int(getattr(self.page, "width", 0) or 380)
+        except Exception:
+            pw = 380
+        tile_w = max(88, min(150, int((pw - 44) / 3)))
         tiles = []
-        for s in stocks:
-            val = s["price"] * s.get("vol", 0)
-            size = 96 if val >= maxval * 0.25 else (78 if val >= maxval * 0.06 else 62)
+        for s, v in top:
             col = self._layer_color(s, layer)
-            op = 0.22 + 0.45 * min(1.0, abs(self._layer_val(s, layer)) / (3.0 if layer in ("chg", "week") else 2.0))
+            op = 0.20 + 0.55 * min(1.0, abs(v) / maxabs)
             tiles.append(ft.Container(
-                width=size, height=48, padding=5, border_radius=8, bgcolor=self.op(min(0.85, op), col),
-                border=ft.Border.all(1, self.op(0.45, col)),
-                on_click=lambda e, s=s: (S.update(map_on=False, tab=4, q2=s["sym"], grp=None,
-                                                    sel=s["sym"]), self.render()),
-                content=ft.Column(spacing=0, alignment=ft.MainAxisAlignment.CENTER, controls=[
-                    ft.Text(s["sym"], size=10, color=self.TXT, weight=ft.FontWeight.BOLD, max_lines=1),
-                    ft.Text(self._layer_fmt(s, layer), size=8, color=self.TXT, max_lines=1)])))
+                width=tile_w, height=52, padding=5, border_radius=9, bgcolor=self.op(min(0.85, op), col),
+                border=ft.Border.all(1, self.op(0.5, col)), tooltip=s.get("name") or s["sym"],
+                on_click=lambda e, s=s: (self.ensure_stock(s["sym"]),
+                                         S.update(map_on=False, sym_view=s["sym"], tab=0), self.render()),
+                content=ft.Column(spacing=0, alignment=ft.MainAxisAlignment.CENTER,
+                                  horizontal_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                                      ft.Text(s["sym"], size=11, color=self.TXT, weight=ft.FontWeight.BOLD,
+                                              max_lines=1, text_align=ft.TextAlign.CENTER),
+                                      ft.Text(self._layer_fmt(s, layer), size=9, color=self.TXT, max_lines=1)])))
         out.append(ft.Row(spacing=4, run_spacing=4, wrap=True, rtl=True, controls=tiles))
-        out.append(ft.Text("اندازهٔ هر خانه = ارزش معاملات • رنگ = لایهٔ انتخابی • با زدن هر خانه، جزئیات نماد باز می‌شود."
-                           "(نقشهٔ ۴۸ حالتهٔ صندوق‌های طلا در این نسخه پیاده نشده است.)",
-                           size=8, color=self.TXT2))
+        out.append(ft.Text("در هر لایه، نمادها بر اساس همان معیار انتخاب و مرتب می‌شوند؛ پس با عوض کردن لایه، "
+                           "نمادها و رنگ‌ها تغییر می‌کنند. رنگ پررنگ‌تر = مقدار بزرگ‌تر. با زدن هر خانه، صفحهٔ نماد باز می‌شود. "
+                           "«قدرت خریدار» و «پول حقیقی» از دادهٔ حقیقی/حقوقی TSETMC و «نسبت حجم» از تاریخچهٔ روزانه محاسبه می‌شود.",
+                           size=8, color=self.DIM))
         return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
 
     # ================= filter builder =================
@@ -257,6 +294,8 @@ class Advanced:
                ft.Row(rtl=True, spacing=6, controls=[
                    ft.Text("سازندهٔ فیلتر (بدون کدنویسی)", size=13, color=self.TXT, weight=ft.FontWeight.BOLD, expand=True),
                    self.pill("💾 ذخیرهٔ فیلتر", False, self.BLUE, save_filter)]),
+               ft.Text("۱) فیلد را انتخاب کن ۲) عملگر و مقدار را بنویس ۳) «افزودن شرط» را بزن. "
+                       "نتیجه پایین همین صفحه، از دادهٔ واقعی نمادها، نمایش داده می‌شود.", size=9, color=self.TXT2),
                ] + sf_rows
         if not adv_ok:
             out.append(ft.Text("🔒 سازندهٔ فیلتر در پلن نقره‌ای و بالاتر فعال است.", size=10, color=self.ORANGE))
@@ -274,7 +313,8 @@ class Advanced:
                               filled=True, fill_color=self.SURF, border_color=self.LINE, text_size=12,
                               color=self.TXT, content_padding=8, keyboard_type=ft.KeyboardType.NUMBER,
                               hint_style=ft.TextStyle(color=self.TXT2),
-                              on_change=lambda e: S.__setitem__("fv", e.control.value))
+                              on_change=lambda e: S.__setitem__("fv", e.control.value),
+                              on_submit=lambda e: add_cond(e))
             out.append(ft.Row(rtl=True, spacing=6, controls=[
                 ft.Text(f"{dict(F_FIELDS)[ff]}:", size=11, color=self.TXT2),
                 vt,
@@ -670,9 +710,8 @@ class Advanced:
         out.append(ft.Text("آخرین اطلاعیه‌های کدال", size=11, color=self.TXT2, weight=ft.FontWeight.BOLD))
         for n in notices[:8]:
             out.append(ft.Text(f"• {n.get('date','')} — {n.get('title','')[:80]}", size=9, color=self.TXT))
-        out.append(ft.Text("توجه: در این نسخه فقط فهرست اطلاعیه‌ها و نسبت‌های قیمتی نمایش داده می‌شود؛ "
-                           "تجزیهٔ کامل صورت‌های مالی (ترازنامه/سود و زیان از ۱۳۶۸) پیاده نشده است.",
-                           size=8, color=self.TXT2))
+        out.append(ft.Text("دریافت اطلاعیه‌ها از کدال انجام می‌شود؛ تجزیهٔ کامل صورت‌های مالی "
+                           "(ترازنامه/سود و زیان) در این نسخه پیاده نشده است.", size=8, color=self.DIM))
         return ft.Column(spacing=6, controls=out)
 
     def load_codal(self, sym, code):
@@ -683,7 +722,7 @@ class Advanced:
 
         def w():
             try:
-                S["codal"][sym] = self.TS.fetch_codal(code)
+                S["codal"][sym] = self.TS.fetch_codal(code, sym=sym)
             except Exception:
                 S["codal"][sym] = []
             finally:
@@ -882,8 +921,15 @@ class Advanced:
                 out.append(ft.Container(padding=8, border_radius=10, bgcolor=self.op(0.12, self.BLUE),
                                         content=ft.Text(txt, size=10, color=self.TXT)))
 
-        out += self._gold_portfolio(g, caps)
         out += self._gold_funds()
+        out.append(ft.Container(padding=12, border_radius=14, bgcolor=self.op(0.05, self.GOLD),
+                                border=ft.Border.all(1, self.op(0.3, self.GOLD)),
+                                content=ft.Column(spacing=4, controls=[
+                                    ft.Text("این داشبورد فقط تحلیل و هشدار است", size=11, color=self.GOLD,
+                                            weight=ft.FontWeight.BOLD),
+                                    ft.Text("خرید و فروش در BourseView انجام نمی‌شود. قیمت‌ها، حباب، سناریو و صندوق‌ها "
+                                            "را ببین و برای خبر‌دار شدن از تغییر قیمت، هشدار قیمتی یا هشدارهای "
+                                            "هوشمند را در بخش «هشدارها» فعال کن.", size=9, color=self.TXT2)])))
         return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
 
     def _bubble_row(self, label, b, is_gram):
@@ -1341,10 +1387,139 @@ class Advanced:
                                         ft.Text(self.money(s["price"]), size=10, color=self.TXT),
                                         self.chip(("▲" if cc >= 0 else "▼") + self.dec(abs(cc), 2) + "٪",
                                                   self.GREEN if cc >= 0 else self.RED)])))
-        out.append(ft.Text("بازدهی روز از دادهٔ دیده‌بان است؛ در حالت نمونه/مرجع برخی اعداد برآوردی هستند.", size=8, color=self.TXT2))
+        out.append(ft.Text("بازدهی روز و ارزش معاملات از دادهٔ زندهٔ TSETMC است؛ نماد بدون داده نمایش داده نمی‌شود.", size=8, color=self.DIM))
         return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
 
     # ================= گزارش تولید و فروش (پلاتینیوم) =================
+    def _ps_pick(self, sym):
+        self.ensure_stock(sym)
+        self.S["ps_sym"] = sym
+        self.S["ps_q"] = ""
+        self.S.setdefault("codal", {})[sym] = self.S.get("codal", {}).get(sym)
+        try:
+            if self.ps_tf is not None:
+                self.ps_tf.value = ""
+        except Exception:
+            pass
+        self.render()
+
+    def _ps_change(self, q):
+        self.S["ps_q"] = q or ""
+        try:
+            self.ps_host.controls = self._ps_body()
+            self.ps_host.update()
+        except Exception:
+            self.render()
+
+    def _ps_body(self):
+        S = self.S
+        out = []
+        q = (S.get("ps_q") or "").strip()
+        if q:
+            matches = self.match_symbols(q, 18)
+        else:
+            matches = [s for s in sorted(S["stocks"], key=lambda x: x.get("value_b") or 0, reverse=True)
+                       if s.get("price") and self.is_main(s)][:12]
+        if matches:
+            out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
+                self.pill(x["sym"], S.get("ps_sym") == x["sym"], self.GOLD,
+                          lambda e, s=x["sym"]: self._ps_pick(s))
+                for x in matches]))
+        elif q:
+            out.append(ft.Text("نمادی با این نام پیدا نشد. نام شرکت را هم می‌توانی بنویسی.", size=10, color=self.TXT2))
+        if not q:
+            out.append(ft.Text("یا از جستجوی بالا هر نماد دیگری را پیدا کن.", size=8, color=self.DIM))
+        sel = S.get("ps_sym")
+        if not sel:
+            return out
+        st = next((s for s in S["stocks"] if s["sym"] == sel), None)
+        if not st:
+            self.ensure_stock(sel)
+            st = next((s for s in S["stocks"] if s["sym"] == sel), None)
+        if not st:
+            return out
+        out.append(ft.Row(rtl=True, spacing=6, controls=[
+            ft.Column(expand=True, spacing=0, controls=[
+                ft.Text(st["sym"], size=14, color=self.TXT, weight=ft.FontWeight.BOLD),
+                ft.Text(st.get("name") or "", size=9, color=self.TXT2, max_lines=1)]),
+            self.chip("کدال" if st.get("code") else "در حال یافتن کد نماد…", self.BLUE)]))
+        if not st.get("code"):
+            out.append(ft.Text("کد TSETMC این نماد در حال دریافت است؛ چند لحظه بعد دوباره نگاه کن.", size=10, color=self.TXT2))
+            return out
+        notices = S["codal"].get(sel)
+        if notices is None:
+            if sel not in S["codal_busy"]:
+                self.load_codal(sel, st["code"])
+            out.append(ft.Row(rtl=True, spacing=8, controls=[
+                ft.ProgressRing(width=18, height=18, stroke_width=2),
+                ft.Text(f"در حال دریافت اطلاعیه‌های کدال برای {sel}…", size=10, color=self.TXT2)]))
+            return out
+        if not notices:
+            out.append(ft.Container(padding=12, border_radius=12, bgcolor=self.SURF,
+                                    border=ft.Border.all(1, self.LINE),
+                                    content=ft.Column(spacing=6, controls=[
+                                        ft.Text(f"اطلاعیه‌ای برای {sel} دریافت نشد (کدال در دسترس نیست یا نماد اطلاعیه ندارد).",
+                                                size=10, color=self.TXT2),
+                                        self.pill("تلاش دوباره", True, self.BLUE,
+                                                  lambda e, s=sel: (S["codal"].pop(s, None), self.render()))])))
+        else:
+            keys = ("تولید", "فروش", "عملکرد ماهانه", "فروش محصولات", "درآمد", "مقدار", "نرخ")
+            prod = [n for n in notices if any(k in (n.get("title") or "") for k in keys)]
+            def nrow(n, col):
+                title = (n.get("title") or "—").strip()
+                date = str(n.get("date") or "—").strip()
+                link = (n.get("link") or "").strip()
+                row = ft.Row(rtl=True, spacing=6, controls=[
+                    ft.Container(width=4, height=34, border_radius=2, bgcolor=col),
+                    ft.Column(expand=True, spacing=1, controls=[
+                        ft.Text(title[:110], size=10, color=self.TXT, weight=ft.FontWeight.BOLD, max_lines=2),
+                        ft.Text(f"تاریخ: {date}", size=8, color=self.TXT2)]),
+                    (ft.Icon(self.IC.OPEN_IN_NEW, size=15, color=self.BLUE) if link else ft.Container())])
+                c = ft.Container(padding=8, border_radius=10, bgcolor=self.SURF,
+                                 border=ft.Border.all(1, self.op(0.35, col)), content=row)
+                if link:
+                    c.on_click = lambda e, u=link: self.page.launch_url(u)
+                return c
+            if prod:
+                out.append(ft.Text(f"گزارش‌های تولید و فروش {sel} ({self.fa(len(prod))} مورد)",
+                                   size=12, color=self.GOLD, weight=ft.FontWeight.BOLD))
+                out += [nrow(n, self.GOLD) for n in prod[:12]]
+            rest = [n for n in notices if n not in prod]
+            if rest:
+                out.append(ft.Text(f"سایر اطلاعیه‌های کدال {sel}", size=12, color=self.TXT2, weight=ft.FontWeight.BOLD))
+                out += [nrow(n, self.BLUE) for n in rest[:12]]
+            out.append(ft.Text("عنوان، تاریخ و لینک مستقیم اطلاعیه‌ها از کدال است؛ با زدن هر مورد، صفحهٔ گزارش در "
+                               "مرورگر باز می‌شود. جدول عددی ماهانه در این نسخه تجزیه نشده است.", size=8, color=self.DIM))
+        # اخبار مرتبط
+        try:
+            news = S.get("news")
+            if news is None and not S.get("news_busy"):
+                self.ensure_news()
+            nm = (st.get("name") or "").replace("شرکت", "").strip()
+            rel = []
+            for n in (S.get("news") or []):
+                t = (n.get("title") or "")
+                if sel in t or (nm and len(nm) > 3 and nm[:10] in t):
+                    rel.append(n)
+            out.append(ft.Text(f"اخبار مرتبط با {sel}", size=12, color=self.TXT2, weight=ft.FontWeight.BOLD))
+            if rel:
+                for n in rel[:6]:
+                    link = n.get("link") or ""
+                    row = ft.Row(rtl=True, spacing=6, controls=[
+                        ft.Container(width=4, height=26, border_radius=2, bgcolor=self.ACC),
+                        ft.Text((n.get("title") or "")[:110], size=10, color=self.TXT, expand=True, max_lines=2),
+                        ft.Text(str(n.get("date") or n.get("source") or "")[:16], size=8, color=self.TXT2)])
+                    c = ft.Container(padding=7, border_radius=10, bgcolor=self.SURF,
+                                     border=ft.Border.all(1, self.LINE), content=row)
+                    if link:
+                        c.on_click = lambda e, u=link: self.page.launch_url(u)
+                    out.append(c)
+            else:
+                out.append(ft.Text("خبری با نام این نماد در خوراک خبری فعلی پیدا نشد.", size=9, color=self.TXT2))
+        except Exception:
+            pass
+        return out
+
     def prodsale_view(self):
         S = self.S
         caps = S.get("caps") or {}
@@ -1354,48 +1529,20 @@ class Advanced:
                                     border=ft.Border.all(1, self.op(0.4, self.ORANGE)),
                                     content=ft.Text("🔒 گزارش تولید و فروش مخصوص پلن پلاتینیوم است.", size=12, color=self.ORANGE)))
             return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
-        out.append(ft.Text("گزارش‌های ماهانهٔ تولید و فروش از اطلاعیه‌های کدال (TSETMC) خوانده می‌شود. "
-                           "ابتدا نماد را انتخاب کنید.", size=9, color=self.TXT2))
-        cands = [s for s in S["stocks"] if s.get("code")]
-        if not cands:
-            out.append(ft.Text("برای دریافت گزارش، دادهٔ زندهٔ TSETMC لازم است تا کد کدال نمادها مشخص شود. "
-                               "از تب بازار «به‌روزرسانی» یا از منو «واردات داده» را بزنید.", size=10, color=self.TXT2))
-            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
-        prio = ["فولاد", "فملی", "خودرو", "فارس", "نوری", "شتران", "وبملت", "کگل", "کچاد", "شپنا", "ذوب", "تاپیکو"]
-        order = sorted(cands, key=lambda s: (prio.index(s["sym"]) if s["sym"] in prio else 99))
-        sel = S.get("ps_sym") if any(s["sym"] == S.get("ps_sym") for s in cands) else order[0]["sym"]
-        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
-            self.pill(s["sym"], s["sym"] == sel, self.GOLD, lambda e, s=s: (S.update(ps_sym=s["sym"]), self.render()))
-            for s in order[:18]]))
-        st = next(s for s in cands if s["sym"] == sel)
-        notices = S["codal"].get(sel)
-        if notices is None:
-            if sel not in S["codal_busy"]:
-                self.load_codal(sel, st["code"])
-            out.append(ft.Row(alignment=ft.MainAxisAlignment.CENTER, controls=[ft.ProgressRing(width=24, height=24)]))
-            out.append(ft.Text(f"در حال دریافت اطلاعیه‌های کدال برای {sel}…", size=10, color=self.TXT2))
-            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
-        if not notices:
-            out.append(ft.Text(f"اطلاعیه‌ای برای {sel} دریافت نشد (کدال در دسترس نیست یا نماد اطلاعیه ندارد).", size=10, color=self.TXT2))
-            return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
-        keys = ("تولید", "فروش", "عملکرد ماهانه", "فروش محصولات", "درآمد", "مقدار", "نرخ")
-        prod = [n for n in notices if any(k in (n.get("title") or "") for k in keys)]
-        if prod:
-            out.append(ft.Text(f"گزارش‌های تولید و فروش {sel} ({self.fa(len(prod))} مورد)", size=12, color=self.GOLD, weight=ft.FontWeight.BOLD))
-            for n in prod[:12]:
-                out.append(ft.Container(padding=8, border_radius=10, bgcolor=self.SURF,
-                                        border=ft.Border.all(1, self.op(0.35, self.GOLD)),
-                                        content=ft.Column(spacing=2, controls=[
-                                            ft.Text(n.get("title") or "—", size=10, color=self.TXT, weight=ft.FontWeight.BOLD),
-                                            ft.Row(rtl=True, spacing=6, controls=[
-                                                self.chip("عملکرد ماهانه", self.GOLD),
-                                                ft.Text(f"تاریخ: {self.fa(n.get('date', '') or '—')}", size=8, color=self.TXT2, expand=True)]),
-                                            ft.Text((n.get("link") or "")[:120], size=8, color=self.TXT2) if n.get("link") else ft.Container()])))
-        else:
-            out.append(ft.Text(f"در اطلاعیه‌های اخیر {sel} موردی با عنوان تولید/فروش/عملکرد ماهانه پیدا نشد.", size=10, color=self.TXT2))
-        out.append(ft.Text("شفاف: در این نسخه عنوان، تاریخ و لینک اطلاعیه‌های تولید و فروش کدال فهرست می‌شود. "
-                           "جدول عددی ماهانه (مقدار تولید، مقدار فروش، نرخ فروش و مقایسهٔ سالانه) "
-                           "از فایل‌های کدال تجزیه نشده است.", size=8, color=self.TXT2))
+        out.append(ft.Text("نام هر نمادی را جستجو کن تا گزارش‌های ماهانه و اطلاعیه‌های کدال آن با تاریخ و لینک بیاید. "
+                           "همچنین اخبار مرتبط با همان نماد نمایش داده می‌شود.", size=9, color=self.TXT2))
+        if not hasattr(self, "ps_tf") or self.ps_tf is None:
+            self.ps_tf = ft.TextField(hint_text="جستجوی نماد… مثلاً خودرو، فولاد، کی بی سی",
+                                      value=S.get("ps_q", ""), expand=True, border_radius=14, filled=True,
+                                      fill_color=self.SURF, border_color=self.LINE, focused_border_color=self.ACC,
+                                      text_size=12, color=self.TXT, content_padding=10,
+                                      hint_style=ft.TextStyle(color=self.TXT2), prefix_icon=self.IC.SEARCH,
+                                      on_change=lambda e: self._ps_change(e.control.value or ""))
+        self.ps_host = ft.Column(spacing=8)
+        self.ps_host.controls = self._ps_body()
+        out.append(ft.Container(padding=4, border_radius=14, bgcolor=self.SURF,
+                                border=ft.Border.all(1, self.LINE), content=self.ps_tf))
+        out.append(self.ps_host)
         return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
 
     # ================= تست اتصال =================

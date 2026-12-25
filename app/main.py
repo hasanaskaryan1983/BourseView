@@ -22,6 +22,50 @@ except Exception as _ex:
         pass
 
 TZT = timezone(timedelta(hours=3, minutes=30))
+try:
+    from services.universe import UNIVERSE as _UNI_RAW
+except Exception:
+    _UNI_RAW = []
+UNIV = {}
+try:
+    for _u in _UNI_RAW:
+        if len(_u) >= 3:
+            UNIV[str(_u[0]).strip()] = (str(_u[1]).strip(), str(_u[2]).strip())
+except Exception:
+    pass
+
+
+def _normz(s):
+    s = str(s or "").replace("\u200c", "").replace("\u200f", "").replace("\u200e", "")
+    s = s.replace("\u0643", "\u06a9").replace("\u064a", "\u06cc").replace("\u0649", "\u06cc").replace("\u0629", "\u0647")
+    return "".join(s.split()).lower()
+
+
+def _ini(s):
+    parts = [w for w in str(s or "").replace("\u200c", " ").split() if w]
+    return "".join(w[0] for w in parts)
+
+
+def _match_score(sym, name, qn):
+    """امتیاز تطابق جستجو: ۰ نماد دقیق، ۱ شروع نماد، ۲ داخل نماد، ۳ سرواژه‌ها («کب» برای «کی بی سی»)، ۴ نام شرکت."""
+    ns = _normz(sym); nn = _normz(name)
+    if not ns and not nn:
+        return 99
+    if ns == qn:
+        return 0
+    if ns.startswith(qn):
+        return 1
+    if qn in ns:
+        return 2
+    ini = _normz(_ini(sym) + _ini(name))
+    if len(qn) >= 2 and qn in ini:
+        return 3
+    if qn in nn:
+        return 4
+    return 99
+
+
+
 # ---------- پوستهٔ تازه: گرافیت شب + سبزآبی ----------
 BG = "#070B14"; BG2 = "#0B1322"; BG3 = "#0F1A2B"
 CARD = "#101A2B"; CARD2 = "#16233A"; LINE = "#1F2F49"
@@ -344,11 +388,73 @@ async def main(page: ft.Page):
     def find_stock(sym):
         return next((x for x in S["stocks"] if x["sym"] == sym), None)
 
+    def ensure_stock(sym):
+        """نماد را از فهرست محلی (شناسنامهٔ نمادها) به حافظه اضافه می‌کند و کد/قیمت/تاریخچه را می‌گیرد."""
+        sym = (sym or "").strip()
+        if not sym:
+            return None
+        st = find_stock(sym)
+        if st:
+            return st
+        nm, sec = UNIV.get(sym, ("", ""))
+        st = blank_stock(sym, nm or sym, "", sec or "")
+        S["stocks"].append(st)
+        if sec:
+            GRP[sym] = sec
+        if TS is not None:
+            def w():
+                try:
+                    for r in TS.fetch_search(sym, 8):
+                        if r.get("sym") == sym:
+                            st["code"] = r.get("code") or st.get("code")
+                            if not nm:
+                                st["name"] = r.get("name") or st["name"]
+                            if r.get("sector"):
+                                st["sector"] = r["sector"]; GRP[sym] = r["sector"]
+                            break
+                except Exception:
+                    pass
+                if st.get("code") and not st.get("price"):
+                    try:
+                        ensure_quote(sym)
+                    except Exception:
+                        pass
+                try:
+                    S["order_rev"] = S.get("order_rev", 0) + 1
+                    render()
+                except Exception:
+                    pass
+            threading.Thread(target=w, daemon=True).start()
+        return st
+
+    def match_symbols(qq, limit=25):
+        """جستجوی محلی روی همهٔ دیده‌بان + شناسنامهٔ نمادها (بدون نیاز به اینترنت)."""
+        qn = _normz(qq)
+        if not qn:
+            return []
+        out, seen = [], set()
+        for s in S["stocks"]:
+            sc = _match_score(s["sym"], s.get("name", ""), qn)
+            if sc < 99:
+                out.append((sc, s)); seen.add(s["sym"])
+        for sym, (nm, sec) in UNIV.items():
+            if sym in seen:
+                continue
+            sc = _match_score(sym, nm, qn)
+            if sc < 99:
+                out.append((sc, dict(sym=sym, name=nm, price=None, d=0, code="")))
+        out.sort(key=lambda z: z[0])
+        return [z[1] for z in out[:limit]]
+
     # ---------- alerts ----------
     def send_notify(subject, body):
         cfg = S.get("notify") or {}
         if NOTIFY is None: return
-        if not ((cfg.get("email") or {}).get("host") or (cfg.get("sms") or {}).get("key")): return
+        em = cfg.get("email") or {}; sm = cfg.get("sms") or {}
+        use_e = bool(em.get("use", True)) and bool(em.get("host"))
+        use_s = bool(sm.get("use", True)) and bool(sm.get("key"))
+        if not (use_e or use_s):
+            return
         def w():
             try:
                 res = NOTIFY.notify_all(cfg, subject, body)
@@ -363,7 +469,8 @@ async def main(page: ft.Page):
     def push_alert(sym, label, notify=True):
         S["alerts"].insert(0, dict(t=now_t(), sym=sym, label=label))
         S["alerts"] = S["alerts"][:60]
-        toast(f"🔔 {sym}: {label}")
+        if (S.get("notify") or {}).get("use_app", True):
+            toast(f"🔔 {sym}: {label}")
         if notify:
             send_notify(f"هشدار {sym}", f"{sym}: {label} — {now_t()}")
 
@@ -615,7 +722,7 @@ async def main(page: ft.Page):
             try:
                 h = TS.fetch_history(st["code"])
                 if h:
-                    S.setdefault("ph", {})[sym] = h[-400:]
+                    S.setdefault("ph", {})[sym] = h[-1200:]
                     S["order_rev"] = S.get("order_rev", 0) + 1
                     ok = True
                     try: TS.PH.write_text(json.dumps(S["ph"], ensure_ascii=False))
@@ -690,7 +797,7 @@ async def main(page: ft.Page):
     def add_remote(q, gen_key, gen):
         if TS is None: return
         def w():
-            try: rs = TS.fetch_search(q)
+            try: rs = TS.fetch_search(q, 8)
             except Exception: rs = []
             for r in rs:
                 if r["sym"] and not find_stock(r["sym"]):
@@ -830,7 +937,7 @@ async def main(page: ft.Page):
         def w():
             time.sleep(0.3)
             if S.get("pksgen") != gen: return
-            try: rs = TS.fetch_search(q)
+            try: rs = TS.fetch_search(q, 8)
             except Exception: rs = []
             for r in rs:
                 if r["sym"] and not find_stock(r["sym"]):
@@ -924,7 +1031,6 @@ async def main(page: ft.Page):
                          border_color=LINE, focused_border_color=ACC, text_size=12, color=TXT, expand=True,
                          content_padding=10, hint_style=ft.TextStyle(color=TXT2), prefix_icon=IC.SEARCH,
                          on_change=lambda e: pk_search(e.control.value or ""))
-    pk_list = ft.Column(spacing=4)
     nc_tf = ft.TextField(hint_text="نام دیده‌بان (مثلاً سبد من)", border_radius=12, filled=True, fill_color=SURF,
                          border_color=LINE, text_size=12, color=TXT, expand=True, content_padding=10,
                          hint_style=ft.TextStyle(color=TXT2))
@@ -954,85 +1060,248 @@ async def main(page: ft.Page):
                                     pill("بازکردن منبع", False, GOLD, open_source),
                                     pill("بستن", False, TXT2, lambda e: (S.update(imp=False), render()))])]))
 
+    home_search_col = ft.Column(spacing=8, visible=False)
+    home_body = ft.Column(spacing=10)
+    search2_col = ft.Column(spacing=8, visible=False)
+    search2_body = ft.Column(spacing=8)
+    pk_list = ft.Column(spacing=4, scroll=ft.ScrollMode.AUTO)
+    pa_row = ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True)
+    pa_msg = ft.Text("", size=10, color=TXT2, visible=False)
+
+    def _home_result_rows():
+        q = (S.get("q") or "").strip()
+        rows = list(S.get("qres") or [])
+        out = []
+        if S.get("qbusy") and len(rows) < 3:
+            out.append(ft.Row(rtl=True, spacing=8, controls=[
+                ft.ProgressRing(width=16, height=16, stroke_width=2),
+                ft.Text("در حال جستجو در TSETMC…", size=11, color=TXT2)]))
+        for x in rows:
+            out.append(stock_row(x))
+        if not rows and not S.get("qbusy") and q:
+            out.append(ft.Container(padding=14, border_radius=14, bgcolor=SURF, border=ft.Border.all(1, LINE),
+                                    content=ft.Text("نمادی با این نام پیدا نشد. املای نماد را بررسی کن.",
+                                                    size=12, color=TXT2)))
+        return out
+
+    def _home_ui():
+        q = (S.get("q") or "").strip()
+        try:
+            home_search_col.visible = bool(q)
+            home_body.visible = not bool(q)
+            if q:
+                home_search_col.controls = _home_result_rows()
+            home_search_col.update(); home_body.update()
+        except Exception:
+            render()
+
     def home_search(q):
         S["q"] = q or ""
-        qq = S["q"].strip().lower()
+        qq = S["q"].strip()
         g = S.get("qgen", 0) + 1; S["qgen"] = g
         if not qq:
             S["qres"] = []; S["qbusy"] = False
-            render(); return
-        S["qres"] = [x["sym"] for x in S["stocks"] if qq in (x["sym"] + " " + x.get("name", "")).lower()][:25]
-        S["qbusy"] = TS is not None and len(S["qres"]) < 6
-        render()
-        if TS is None or len(S["qres"]) >= 6: return
+            _home_ui(); return
+        S["qres"] = match_symbols(qq, 25)
+        S["qbusy"] = TS is not None and len(S["qres"]) < 4
+        _home_ui()
+        if TS is None or len(S["qres"]) >= 10:
+            return
         def w():
             time.sleep(0.3)
             if S.get("qgen") != g: return
-            try: rs = TS.fetch_search(S["q"].strip())
+            try: rs = TS.fetch_search(qq, 8)
             except Exception: rs = []
             for r in rs:
-                if r["sym"] and not find_stock(r["sym"]):
+                if r.get("sym") and not find_stock(r["sym"]):
                     S["stocks"].append(blank_stock(r["sym"], r.get("name") or r["sym"],
                                                    r.get("code", ""), r.get("sector", "")))
-                    GRP[r["sym"]] = r.get("sector") or "سایر"
+                    GRP[r["sym"]] = r.get("sector") or GRP.get(r["sym"]) or "سایر"
             if S.get("qgen") == g:
-                qq2 = (S.get("q") or "").strip().lower()
-                S["qres"] = [x["sym"] for x in S["stocks"]
-                             if qq2 in (x["sym"] + " " + x.get("name", "")).lower()][:25]
+                S["qres"] = match_symbols((S.get("q") or "").strip(), 25)
                 S["qbusy"] = False
                 S["order_rev"] = S.get("order_rev", 0) + 1
-                try: render()
-                except Exception: pass
+                _home_ui()
         threading.Thread(target=w, daemon=True).start()
+
+    def _s2_rows():
+        q = (S.get("q2") or "").strip()
+        grp = S.get("grp")
+        if grp:
+            res = [x for x in S["stocks"] if (GRP.get(x["sym"]) or x.get("sector") or "سایر") == grp]
+            have = {x["sym"] for x in res}
+            for sym, (nm, sec) in UNIV.items():
+                if sym not in have and ((grp in (sec or "")) or (grp in (nm or ""))):
+                    res.append(dict(sym=sym, name=nm, price=None, d=0, code=""))
+        else:
+            res = match_symbols(q, 120) if q else []
+        out = [ft.Row(rtl=True, spacing=6, controls=[
+            pill("✕ بازگشت", False, TXT2,
+                 lambda e: (S.update(grp=None, q2=""), setattr(search2, "value", ""), render())),
+            ft.Text(f"{grp or q} • {fa(len(res))} نماد", size=11, color=TXT2, expand=True)])]
+        if S.get("sbusy") and not res:
+            out.append(ft.Row(rtl=True, spacing=8, controls=[
+                ft.ProgressRing(width=16, height=16, stroke_width=2),
+                ft.Text("در حال جستجو در TSETMC…", size=10, color=TXT2)]))
+        if res:
+            out += [stock_row(x) for x in res[:120]]
+        elif not S.get("sbusy"):
+            out.append(ft.Text("نتیجه‌ای نیست. نام یا نماد را کامل‌تر بنویس.", size=11, color=TXT2))
+        return out
+
+    def _s2_ui():
+        q = (S.get("q2") or "").strip(); grp = S.get("grp")
+        try:
+            search2_col.visible = bool(q or grp)
+            search2_body.visible = not bool(q or grp)
+            if q or grp:
+                search2_col.controls = _s2_rows()
+            search2_col.update(); search2_body.update()
+        except Exception:
+            render()
 
     def search2_change(q):
         S["q2"] = q or ""; S["grp"] = None
         g = S.get("sgen", 0) + 1; S["sgen"] = g
         qq = S["q2"].strip()
-        S["sbusy"] = bool(qq) and TS is not None
-        render()
-        if TS is None or not qq: return
+        if not qq:
+            S["sbusy"] = False
+            _s2_ui(); return
+        S["sbusy"] = TS is not None and len(match_symbols(qq, 3)) < 3
+        _s2_ui()
+        if TS is None:
+            return
         def w():
             time.sleep(0.3)
             if S.get("sgen") != g: return
-            try: rs = TS.fetch_search(qq)
+            try: rs = TS.fetch_search(qq, 8)
             except Exception: rs = []
             for r in rs:
-                if r["sym"] and not find_stock(r["sym"]):
+                if r.get("sym") and not find_stock(r["sym"]):
                     S["stocks"].append(blank_stock(r["sym"], r.get("name") or r["sym"],
                                                    r.get("code", ""), r.get("sector", "")))
-                    GRP[r["sym"]] = r.get("sector") or "سایر"
+                    GRP[r["sym"]] = r.get("sector") or GRP.get(r["sym"]) or "سایر"
             if S.get("sgen") == g:
                 S["sbusy"] = False
                 S["order_rev"] = S.get("order_rev", 0) + 1
-                try: render()
-                except Exception: pass
+                _s2_ui()
         threading.Thread(target=w, daemon=True).start()
+
+    def _pk_rows():
+        cur = set(S["lists"].get(S["lactive"], []))
+        qq = (S.get("wl_q") or "").strip()
+        if S.get("pkbusy"):
+            return [ft.Row(alignment=ft.MainAxisAlignment.CENTER,
+                           controls=[ft.ProgressRing(width=18, height=18, stroke_width=2)]),
+                    ft.Text("در حال جستجو در TSETMC…", size=10, color=TXT2)]
+        if qq:
+            src = match_symbols(qq, 40)
+        else:
+            src = sorted([x for x in S["stocks"] if x.get("live") and x.get("price")],
+                         key=lambda x: x.get("value_b") or 0, reverse=True)[:20]
+        prows = []
+        for x in src[:40]:
+            inc = x["sym"] in cur
+            prows.append(ft.Container(padding=ft.Padding(10, 8, 10, 8), border_radius=11,
+                                      bgcolor=op(0.035, W), border=ft.Border.all(1, LINE),
+                                      on_click=lambda e, s=x["sym"]: (ensure_stock(s), toggle_in_list(s, S["lactive"])),
+                                      content=ft.Row(rtl=True, spacing=8, controls=[
+                                          ft.Icon(IC.CHECK_CIRCLE if inc else IC.ADD_CIRCLE_OUTLINE, size=19,
+                                                  color=GREEN if inc else TXT2),
+                                          ft.Column(expand=True, spacing=0, controls=[
+                                              ft.Text(x["sym"], size=12, color=TXT, weight=ft.FontWeight.BOLD),
+                                              ft.Text(x.get("name") or "", size=8, color=TXT2, max_lines=1)]),
+                                          ft.Text(money(x.get("last") or x.get("price")) if x.get("price") else "",
+                                                  size=10, color=TXT2)])))
+        return prows or [ft.Text("نتیجه‌ای نیست. نام نماد را کامل‌تر بنویس.", size=11, color=TXT2)]
+
+    def _pk_ui():
+        try:
+            pk_list.controls = _pk_rows()
+            pk_list.update()
+        except Exception:
+            render()
+
+    def pk_search(qq):
+        S["wl_q"] = qq or ""
+        S["pksgen"] = S.get("pksgen", 0) + 1
+        gen = S["pksgen"]
+        q = (S["wl_q"] or "").strip()
+        S["pkbusy"] = TS is not None and bool(q) and len(match_symbols(q, 3)) < 3
+        if not q:
+            _pk_ui(); return
+        _pk_ui()
+        if TS is None:
+            S["pkbusy"] = False
+            return
+        def w():
+            time.sleep(0.3)
+            if S.get("pksgen") != gen: return
+            try: rs = TS.fetch_search(q, 8)
+            except Exception: rs = []
+            for r in rs:
+                if r.get("sym") and not find_stock(r["sym"]):
+                    S["stocks"].append(blank_stock(r["sym"], r.get("name") or r["sym"],
+                                                   r.get("code", ""), r.get("sector", "")))
+                    GRP[r["sym"]] = r.get("sector") or GRP.get(r["sym"]) or "سایر"
+            if S.get("pksgen") == gen:
+                S["pkbusy"] = False
+                S["order_rev"] = S.get("order_rev", 0) + 1
+                _pk_ui()
+        threading.Thread(target=w, daemon=True).start()
+
+    def _pa_rows():
+        qq = (S.get("pa_q") or "").strip()
+        if qq:
+            res = match_symbols(qq, 16)
+        else:
+            res = [find_stock(m) for m in S["lists"].get(S["lactive"], []) if find_stock(m)][:12]
+        ctrls = [pill(x["sym"], S.get("pa_sym") == x["sym"], ACC,
+                      lambda e, s=x["sym"]: (ensure_stock(s), S.update(pa_sym=s, pa_op=">"), render()))
+                 for x in res if x]
+        if qq and not ctrls:
+            msg = "در حال جستجو در TSETMC…" if S.get("pa_busy") else "نمادی پیدا نشد."
+        elif not qq:
+            msg = "یا نماد را جستجو کن؛ می‌توانی از دیده‌بان فعال هم انتخاب کنی."
+        else:
+            msg = ""
+        return ctrls, msg
+
+    def _pa_ui():
+        try:
+            ctrls, msg = _pa_rows()
+            pa_row.controls = ctrls
+            pa_msg.value = msg; pa_msg.visible = bool(msg)
+            pa_row.update(); pa_msg.update()
+        except Exception:
+            render()
 
     def pa_search(q):
         S["pa_q"] = q or ""
-        qq = S["pa_q"].strip().lower()
+        qq = S["pa_q"].strip()
         if not qq:
-            S["pa_res"] = []; render(); return
-        S["pa_res"] = [x["sym"] for x in S["stocks"] if qq in (x["sym"] + " " + x.get("name", "")).lower()][:12]
-        render()
-        if TS is None or len(S["pa_res"]) >= 4: return
+            S["pa_res"] = []; S["pa_busy"] = False
+            _pa_ui(); return
+        S["pa_busy"] = TS is not None and len(match_symbols(qq, 3)) < 3
+        S["pa_res"] = [x["sym"] for x in match_symbols(qq, 16)]
+        _pa_ui()
+        if TS is None:
+            return
         g = S.get("pagen", 0) + 1; S["pagen"] = g
         def w():
-            try: rs = TS.fetch_search(S["pa_q"].strip())
+            time.sleep(0.3)
+            if S.get("pagen") != g: return
+            try: rs = TS.fetch_search(qq, 8)
             except Exception: rs = []
             for r in rs:
-                if r["sym"] and not find_stock(r["sym"]):
+                if r.get("sym") and not find_stock(r["sym"]):
                     S["stocks"].append(blank_stock(r["sym"], r.get("name") or r["sym"],
                                                    r.get("code", ""), r.get("sector", "")))
-                    GRP[r["sym"]] = r.get("sector") or "سایر"
+                    GRP[r["sym"]] = r.get("sector") or GRP.get(r["sym"]) or "سایر"
             if S.get("pagen") == g:
-                qq2 = (S.get("pa_q") or "").strip().lower()
-                S["pa_res"] = [x["sym"] for x in S["stocks"]
-                               if qq2 in (x["sym"] + " " + x.get("name", "")).lower()][:12]
+                S["pa_busy"] = False
                 S["order_rev"] = S.get("order_rev", 0) + 1
-                try: render()
-                except Exception: pass
+                _pa_ui()
         threading.Thread(target=w, daemon=True).start()
 
     # ---------- symbol rows ----------
@@ -1054,7 +1323,7 @@ async def main(page: ft.Page):
             else:
                 right_col = ft.Text("بدون داده", size=9, color=DIM)
         return ft.Container(padding=ft.Padding(12, 9, 12, 9), border_radius=13, bgcolor=op(0.035, W),
-                            border=ft.Border.all(1, LINE), on_click=lambda e, s=x["sym"]: open_symbol(s),
+                            border=ft.Border.all(1, LINE), on_click=lambda e, s=x["sym"]: (ensure_stock(s), open_symbol(s)),
                             content=ft.Row(rtl=True, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                                            controls=left + [right_col]))
 
@@ -1190,7 +1459,7 @@ async def main(page: ft.Page):
             col = GREEN if r >= 0 else RED
             sub = f"{jfmt(d0)} تا {jfmt(d1)}"
             return ft.Container(padding=ft.Padding(12, 8, 12, 8), border_radius=12, bgcolor=op(0.035, W),
-                                border=ft.Border.all(1, LINE), on_click=lambda e, s=x["sym"]: open_symbol(s),
+                                border=ft.Border.all(1, LINE), on_click=lambda e, s=x["sym"]: (ensure_stock(s), open_symbol(s)),
                                 content=ft.Row(rtl=True, spacing=8, controls=[
                                     ft.Column(expand=True, spacing=0, controls=[
                                         ft.Text(x["sym"], size=13, color=TXT, weight=ft.FontWeight.BOLD),
@@ -1219,62 +1488,102 @@ async def main(page: ft.Page):
         top = sorted([x for x in S["stocks"] if x.get("live") and x.get("price") and is_main(x)],
                      key=lambda x: x.get("value_b") or 0, reverse=True)[:10]
         if not top: return ft.Container()
-        rows = [ft.Row(rtl=True, spacing=6, controls=[
-                    ft.Text("نماد", size=9, color=DIM, expand=5),
+        rows = [ft.Row(rtl=True, spacing=4, controls=[
+                    ft.Text("نماد", size=9, color=DIM, expand=4),
                     ft.Text("آخرین", size=9, color=DIM, expand=3, text_align=ft.TextAlign.LEFT),
                     ft.Text("تغییر", size=9, color=DIM, expand=3, text_align=ft.TextAlign.LEFT),
-                    ft.Text("ارزش (همت)", size=9, color=DIM, expand=4, text_align=ft.TextAlign.LEFT)])]
+                    ft.Text("حجم (م سهم)", size=9, color=DIM, expand=3, text_align=ft.TextAlign.LEFT),
+                    ft.Text("ارزش (همت)", size=9, color=DIM, expand=3, text_align=ft.TextAlign.LEFT)])]
         for x in top:
             c = x.get("d") or 0
+            vol = x.get("vol") or 0
+            val = (x.get("value_b") or 0) / 10.0
             rows.append(ft.Container(padding=ft.Padding(8, 8, 8, 8), border_radius=11, bgcolor=op(0.03, W),
-                                     on_click=lambda e, s=x["sym"]: open_symbol(s),
-                                     content=ft.Row(rtl=True, spacing=6, controls=[
-                                         ft.Container(expand=5, content=ft.Column(spacing=0, controls=[
+                                     on_click=lambda e, s=x["sym"]: (ensure_stock(s), open_symbol(s)),
+                                     content=ft.Row(rtl=True, spacing=4, controls=[
+                                         ft.Container(expand=4, content=ft.Column(spacing=0, controls=[
                                              ft.Text(x["sym"], size=12, color=TXT, weight=ft.FontWeight.BOLD),
                                              ft.Text(x.get("name") or "", size=8, color=TXT2, max_lines=1)])),
                                          ft.Text(money(x.get("last") or x.get("price")), size=10, color=TXT,
                                                  expand=3, text_align=ft.TextAlign.LEFT),
-                                         ft.Text(("▲" if c >= 0 else "▼") + dec(abs(c), 1) + "٪", size=10,
+                                         ft.Text(("▲" if c >= 0 else "▼") + dec(abs(c), 2) + "٪", size=10,
                                                  color=GREEN if c >= 0 else RED, expand=3, text_align=ft.TextAlign.LEFT),
-                                         ft.Text(dec((x.get("value_b") or 0) / 10.0, 1), size=10, color=TXT2,
-                                                 expand=4, text_align=ft.TextAlign.LEFT)])))
+                                         ft.Text(fa(f"{vol:,.1f}") if vol else "—", size=10, color=TXT2,
+                                                 expand=3, text_align=ft.TextAlign.LEFT),
+                                         ft.Text(fa(f"{val:,.1f}") if val else "—", size=10, color=TXT2,
+                                                 expand=3, text_align=ft.TextAlign.LEFT)])))
         return ft.Container(padding=12, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, LINE),
-                            content=ft.Column(spacing=6, controls=[sec_title("پرمعامله‌ترین سهام")] + rows))
+                            content=ft.Column(spacing=6, controls=[
+                                sec_title("پرمعامله‌ترین سهام", "ارزش و حجم واقعی امروز")] + rows +
+                                [ft.Text("حجم به میلیون سهم و ارزش به همت (هزار میلیارد تومان) است؛ دادهٔ زندهٔ TSETMC.",
+                                         size=8, color=DIM)]))
+
+    def day_movers():
+        live = [x for x in S["stocks"] if x.get("live") and x.get("price") and is_main(x)
+                and (x.get("value_b") or 0) > 0]
+        if len(live) < 4:
+            return ft.Container()
+        up = sorted([x for x in live if (x.get("d") or 0) > 0], key=lambda x: x["d"], reverse=True)[:5]
+        dn = sorted([x for x in live if (x.get("d") or 0) < 0], key=lambda x: x["d"])[:5]
+        if not up and not dn:
+            return ft.Container()
+        def mrow(x):
+            c = x.get("d") or 0
+            return ft.Container(padding=ft.Padding(10, 7, 10, 7), border_radius=11, bgcolor=op(0.03, W),
+                                on_click=lambda e, s=x["sym"]: (ensure_stock(s), open_symbol(s)),
+                                content=ft.Row(rtl=True, spacing=6, controls=[
+                                    ft.Column(expand=True, spacing=0, controls=[
+                                        ft.Text(x["sym"], size=12, color=TXT, weight=ft.FontWeight.BOLD),
+                                        ft.Text(x.get("name") or "", size=8, color=TXT2, max_lines=1)]),
+                                    ft.Text(money(x.get("last") or x.get("price")), size=10, color=TXT2),
+                                    chip(("▲ " if c >= 0 else "▼ ") + dec(abs(c), 2) + "٪",
+                                         GREEN if c >= 0 else RED, True)]))
+        col = []
+        if up:
+            col.append(ft.Row(rtl=True, controls=[
+                ft.Text("بیشترین رشد امروز", size=12, color=GREEN, weight=ft.FontWeight.BOLD, expand=True),
+                ft.Text("تغییر قیمت پایانی", size=8, color=DIM)]))
+            col += [mrow(x) for x in up]
+        if dn:
+            if up:
+                col.append(ft.Container(height=1, bgcolor=LINE))
+            col.append(ft.Row(rtl=True, controls=[
+                ft.Text("بیشترین افت امروز", size=12, color=RED, weight=ft.FontWeight.BOLD, expand=True),
+                ft.Text("تغییر قیمت پایانی", size=8, color=DIM)]))
+            col += [mrow(x) for x in dn]
+        return ft.Container(padding=12, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, LINE),
+                            content=ft.Column(spacing=6, controls=col))
 
     def home_view():
         q = (S.get("q") or "").strip()
-        out = []
-        out.append(ft.Container(padding=4, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, LINE),
-                                content=ft.Row(rtl=True, spacing=6, controls=[
-                                    home_tf,
-                                    (pill("✕", False, TXT2, lambda e: (setattr(home_tf, "value", ""), home_search("")))
-                                     if q else ft.Container())])))
+        home_tf.value = S.get("q", "")
+        home_search_col.visible = bool(q)
+        home_body.visible = not bool(q)
         if q:
-            res = [x for x in S["stocks"] if x["sym"] in (S.get("qres") or [])]
-            if S.get("qbusy") and not res:
-                out.append(ft.Row(rtl=True, spacing=8, controls=[
-                    ft.ProgressRing(width=16, height=16, stroke_width=2),
-                    ft.Text("در حال جستجو در TSETMC…", size=11, color=TXT2)]))
-            if res:
-                out += [stock_row(x) for x in res]
-            elif not S.get("qbusy"):
-                out.append(ft.Text("نمادی پیدا نشد. املای نماد را بررسی کن.", size=12, color=TXT2))
-            S["home_list"] = ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
-            return S["home_list"]
-        # status/source line
-        if S["fetching"]: stxt, scol = "در حال دریافت دادهٔ زنده…", BLUE
-        elif S["src"] == "live" and S.get("srcerr"): stxt, scol = "اتصال TSETMC قطع است — دادهٔ ذخیره‌شده", GOLD
-        elif S["src"] == "live": stxt, scol = f"دادهٔ زندهٔ TSETMC • {now_t()}", GREEN
-        else: stxt, scol = "هنوز داده‌ای دریافت نشده", GOLD
-        out.append(ft.Row(rtl=True, spacing=6, controls=[
-            ft.Container(width=7, height=7, border_radius=99, bgcolor=scol),
-            ft.Text(stxt, size=10, color=TXT2, expand=True),
-            pill("به‌روزرسانی", False, ACC, refresh)]))
-        out.append(hero_index())
-        out.append(breadth_card())
-        out.append(movers_section())
-        out.append(most_traded())
-        lv = ft.ListView(expand=True, spacing=10, padding=ft.Padding(2, 2, 2, 6), controls=out)
+            home_search_col.controls = _home_result_rows()
+        else:
+            out = []
+            if S["fetching"]: stxt, scol = "در حال دریافت دادهٔ زنده…", BLUE
+            elif S["src"] == "live" and S.get("srcerr"): stxt, scol = "اتصال TSETMC قطع است — دادهٔ ذخیره‌شده", GOLD
+            elif S["src"] == "live": stxt, scol = f"دادهٔ زندهٔ TSETMC • {now_t()}", GREEN
+            else: stxt, scol = "هنوز داده‌ای دریافت نشده", GOLD
+            out.append(ft.Row(rtl=True, spacing=6, controls=[
+                ft.Container(width=7, height=7, border_radius=99, bgcolor=scol),
+                ft.Text(stxt, size=10, color=TXT2, expand=True),
+                pill("به‌روزرسانی", False, ACC, refresh)]))
+            out.append(hero_index())
+            out.append(breadth_card())
+            out.append(day_movers())
+            out.append(movers_section())
+            out.append(most_traded())
+            home_body.controls = out
+        lv = ft.ListView(expand=True, spacing=10, padding=ft.Padding(2, 2, 2, 6), controls=[
+            ft.Container(padding=4, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, LINE),
+                         content=ft.Row(rtl=True, spacing=6, controls=[
+                             home_tf,
+                             (pill("✕", False, TXT2, lambda e: (setattr(home_tf, "value", ""), home_search("")))
+                              if q else ft.Container())])),
+            home_search_col, home_body])
         S["home_list"] = lv
         return lv
 
@@ -1437,34 +1746,8 @@ async def main(page: ft.Page):
             out.append(ft.Row(spacing=6, rtl=True, scroll=ft.ScrollMode.AUTO, controls=chips))
         # sheets
         if S.get("wl_add"):
-            cur = set(S["lists"].get(S["lactive"], []))
-            qq = (S.get("wl_q") or "").strip().lower()
-            if qq:
-                src = [x for x in S["stocks"] if qq in (x["sym"] + " " + x.get("name", "")).lower()]
-            else:
-                src = sorted([x for x in S["stocks"] if x.get("live") and x.get("price")],
-                             key=lambda x: x.get("value_b") or 0, reverse=True)[:20]
-            if S.get("pkbusy"):
-                pk_list.controls = [ft.Row(alignment=ft.MainAxisAlignment.CENTER,
-                                           controls=[ft.ProgressRing(width=18, height=18, stroke_width=2)])]
-            else:
-                prows = []
-                for x in src[:60]:
-                    inc = x["sym"] in cur
-                    prows.append(ft.Container(padding=ft.Padding(10, 8, 10, 8), border_radius=11,
-                                              bgcolor=op(0.035, W), border=ft.Border.all(1, LINE),
-                                              on_click=lambda e, s=x["sym"]: toggle_in_list(s, S["lactive"]),
-                                              content=ft.Row(rtl=True, spacing=8, controls=[
-                                                  ft.Icon(IC.CHECK_CIRCLE if inc else IC.ADD_CIRCLE_OUTLINE, size=19,
-                                                          color=GREEN if inc else TXT2),
-                                                  ft.Column(expand=True, spacing=0, controls=[
-                                                      ft.Text(x["sym"], size=12, color=TXT, weight=ft.FontWeight.BOLD),
-                                                      ft.Text(x.get("name") or "", size=8, color=TXT2, max_lines=1)]),
-                                                  ft.Text(money(x.get("last") or x.get("price")) if x.get("price") else "",
-                                                          size=10, color=TXT2)])))
-                pk_list.controls = prows or [ft.Text("نتیجه‌ای نیست. نام نماد را کامل‌تر بنویس.",
-                                                     size=11, color=TXT2)]
             pk_tf.value = S.get("wl_q", "")
+            pk_list.controls = _pk_rows()
             out.append(ft.Container(padding=12, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, op(0.4, ACC)),
                                     content=ft.Column(spacing=8, controls=[
                                         ft.Row(rtl=True, controls=[
@@ -1472,8 +1755,7 @@ async def main(page: ft.Page):
                                                     weight=ft.FontWeight.BOLD, expand=True),
                                             icon_btn(IC.CLOSE, "بستن", lambda e: (S.update(wl_add=False, wl_q=""), render()))]),
                                         pk_tf,
-                                        ft.Container(height=280, content=ft.Column(spacing=4, scroll=ft.ScrollMode.AUTO,
-                                                                                   controls=pk_list.controls))])))
+                                        ft.Container(height=280, content=pk_list)])))
         if S.get("wl_new"):
             out.append(ft.Container(padding=12, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, op(0.4, GREEN)),
                                     content=ft.Column(spacing=8, controls=[
@@ -1656,19 +1938,50 @@ async def main(page: ft.Page):
                                             ft.Text(a["label"], size=10, color=GREEN, expand=True)])))
         else:
             out.append(ft.Text("هنوز هشداری فعال نشده است.", size=11, color=TXT2))
-        # external notify
+        # channel selection
         ntf = S.setdefault("notify", {})
         em = ntf.setdefault("email", {"host": "", "port": "587", "user": "", "pass": "", "to": ""})
         sm = ntf.setdefault("sms", {"provider": "kavenegar", "key": "", "sender": "", "to": ""})
-        configured = bool(em.get("host") or sm.get("key"))
+        if "use_app" not in ntf:
+            ntf["use_app"] = True
+        em.setdefault("use", bool(em.get("host")))
+        sm.setdefault("use", bool(sm.get("key")))
         opened = bool(S.get("notify_open"))
+        out.append(sec_title("روش اطلاع‌رسانی", "خودت انتخاب کن"))
+        ch_specs = [("اعلان داخل برنامه", "پیام روی همین صفحه + فهرست رویدادها", ntf, "use_app", ACC),
+                    ("ایمیل", "نیاز به تنظیم SMTP دارد", em, "use", BLUE),
+                    ("پیامک", "نیاز به کلید کاوه‌نگار یا ملی‌پیامک دارد", sm, "use", GOLD)]
+        ch_rows = []
+        for label, sub, bag, key, col in ch_specs:
+            on = bool(bag.get(key))
+            ch_rows.append(ft.Container(padding=ft.Padding(10, 6, 10, 6), border_radius=12,
+                                        bgcolor=op(0.05, col) if on else op(0.025, W),
+                                        border=ft.Border.all(1, op(0.45, col) if on else LINE),
+                                        content=ft.Row(rtl=True, spacing=8, controls=[
+                                            ft.Column(expand=True, spacing=0, controls=[
+                                                ft.Text(label, size=11, color=TXT if on else TXT2,
+                                                        weight=ft.FontWeight.BOLD),
+                                                ft.Text(sub, size=8, color=TXT2)]),
+                                            ft.Switch(value=on, active_color=col, scale=0.8,
+                                                      on_change=lambda e, b=bag, k=key: (
+                                                          b.__setitem__(k, bool(e.control.value)),
+                                                          persist(), render()))])))
+        out.append(ft.Container(padding=10, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, LINE),
+                                content=ft.Column(spacing=6, controls=ch_rows)))
+        out.append(ft.Text("پیامک و ایمیل فقط وقتی برنامه باز است و پایش روشن است فرستاده می‌شوند؛ "
+                           "برای هشدار ۲۴ساعته باید یک سرور همیشه‌روشن داشته باشی.", size=8, color=DIM))
+        configured = bool(em.get("host") or sm.get("key"))
+        sel_txt = " • ".join(x for x, ok in (
+            ("داخل برنامه", ntf.get("use_app", True)),
+            ("ایمیل", bool(em.get("use")) and bool(em.get("host"))),
+            ("پیامک", bool(sm.get("use")) and bool(sm.get("key")))) if ok) or "هیچ روشی انتخاب نشده"
         out.append(ft.Container(padding=12, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, LINE),
                                 content=ft.Row(rtl=True, spacing=8, controls=[
                                     ft.Column(expand=True, spacing=1, controls=[
-                                        ft.Text("اعلان بیرونی (ایمیل / پیامک)", size=12, color=TXT,
+                                        ft.Text("تنظیمات ایمیل و پیامک", size=12, color=TXT,
                                                 weight=ft.FontWeight.BOLD),
-                                        ft.Text("هشدارها به کانال تنظیم‌شده هم فرستاده می‌شوند." if configured
-                                                else "تنظیم نشده؛ هشدار فقط داخل برنامه می‌ماند.",
+                                        ft.Text(f"روش‌های فعال: {sel_txt}" if configured
+                                                else f"فعلاً: {sel_txt} — برای ایمیل/پیامک، تنظیمات را کامل کن.",
                                                 size=9, color=TXT2)]),
                                     pill("بستن" if opened else "تنظیم", opened, BLUE,
                                          lambda e: (S.update(notify_open=not opened), render()))])))
@@ -1680,15 +1993,27 @@ async def main(page: ft.Page):
                                     keyboard_type=ft.KeyboardType.NUMBER if num else None,
                                     on_change=lambda e, k=key, b=bag: b.__setitem__(k, e.control.value or ""))
             def save_ntf(_):
-                em["port"] = str(em.get("port") or "587"); persist(); toast("تنظیمات اعلان ذخیره شد ✅")
+                em["port"] = str(em.get("port") or "587")
+                if em.get("host") and em.get("to"):
+                    em["use"] = True
+                if sm.get("key") and sm.get("to"):
+                    sm["use"] = True
+                persist(); toast("تنظیمات اعلان ذخیره شد ✅"); render()
             def test_ntf(_):
-                if NOTIFY is None: toast("ماژول اعلان بارگذاری نشد"); return
+                if NOTIFY is None:
+                    toast("ماژول اعلان بارگذاری نشد"); return
                 def w():
                     try:
-                        res = NOTIFY.notify_all(S.get("notify") or {}, "تست اعلان BourseView",
+                        cfg2 = json.loads(json.dumps(S.get("notify") or {}))
+                        if (cfg2.get("email") or {}).get("host"):
+                            cfg2["email"]["use"] = True
+                        if (cfg2.get("sms") or {}).get("key"):
+                            cfg2["sms"]["use"] = True
+                        res = NOTIFY.notify_all(cfg2, "تست اعلان BourseView",
                                                 f"این یک پیام آزمایشی از BourseView است — {now_t()}")
-                        msg = "هیچ کانالی تنظیم نشده است" if not res else " • ".join(
-                            ("ایمیل" if c == "email" else "پیامک") + (" ✅" if ok else " ❌ " + m[:40]) for c, ok, m in res)
+                        msg = "هیچ کانال بیرونی تنظیم نشده است" if not res else " • ".join(
+                            ("ایمیل" if c == "email" else "پیامک") + (" ✅" if ok else " ❌ " + m[:40])
+                            for c, ok, m in res)
                     except Exception as ex:
                         msg = "خطا: " + str(ex)[:50]
                     try: toast(msg)
@@ -1703,7 +2028,8 @@ async def main(page: ft.Page):
                                             ntf_tf("نام کاربری", em.get("user"), 130, "user", em),
                                             ntf_tf("رمز / App Password", em.get("pass"), 130, "pass", em, pw=True),
                                             ntf_tf("گیرنده", em.get("to"), 210, "to", em)]),
-                                        ft.Text("پیامک (کاوه‌نگار / ملی‌پیامک)", size=10, color=ACC, weight=ft.FontWeight.BOLD),
+                                        ft.Text("پیامک (کاوه‌نگار / ملی‌پیامک)", size=10, color=ACC,
+                                                weight=ft.FontWeight.BOLD),
                                         ft.Row(spacing=6, rtl=True, controls=[
                                             pill("کاوه‌نگار", sm.get("provider") == "kavenegar", BLUE,
                                                  lambda e: (sm.update(provider="kavenegar"), render())),
@@ -1723,35 +2049,29 @@ async def main(page: ft.Page):
     def alert_add_block():
         if S.get("pa_sym"):
             return pa_form(S["pa_sym"])
-        qq = (S.get("pa_q") or "").strip().lower()
-        res = [x for x in S["stocks"] if x["sym"] in (S.get("pa_res") or [])]
-        quick = []
-        if not qq:
-            quick = [m for m in S["lists"].get(S["lactive"], []) if find_stock(m)][:10]
-            res = [find_stock(m) for m in quick if find_stock(m)]
         pa_q_tf.value = S.get("pa_q", "")
-        block = [pa_q_tf,
-                 ft.Row(rtl=True, spacing=5, run_spacing=5, wrap=True, controls=[
-                     pill(x["sym"], False, ACC, lambda e, s=x["sym"]: (S.update(pa_sym=s, pa_op=">"), render()))
-                     for x in res[:16]])]
-        if qq and not res:
-            block.append(ft.Text("نمادی پیدا نشد.", size=10, color=TXT2))
-        if not qq:
-            block.append(ft.Text("یا نماد را جستجو کن؛ می‌توانی از دیده‌بان فعال هم انتخاب کنی.", size=9, color=DIM))
-        return ft.Column(spacing=8, controls=block)
+        ctrls, msg = _pa_rows()
+        pa_row.controls = ctrls
+        pa_msg.value = msg; pa_msg.visible = bool(msg)
+        return ft.Column(spacing=8, controls=[pa_q_tf, pa_row, pa_msg])
 
     # ---------- search tab ----------
     def search_tab():
-        out = [ft.Container(padding=4, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, LINE),
-                            content=search2)]
-        q = (S.get("q2") or "").strip().lower()
+        q = (S.get("q2") or "").strip()
         grp = S.get("grp")
-        if not q and not grp:
+        res_mode = bool(q or grp)
+        search2.value = S.get("q2", "")
+        search2_col.visible = res_mode
+        search2_body.visible = not res_mode
+        if res_mode:
+            search2_col.controls = _s2_rows()
+        else:
+            body = []
             if S.get("recent"):
-                out.append(ft.Row(spacing=6, run_spacing=6, wrap=True, rtl=True, controls=[
+                body.append(ft.Row(spacing=6, run_spacing=6, wrap=True, rtl=True, controls=[
                     ft.Text("اخیر:", size=10, color=TXT2)] +
-                    [pill(r, False, ACC, lambda e, r=r: open_symbol(r)) for r in S["recent"][:8]]))
-            out.append(sec_title("صنایع"))
+                    [pill(r, False, ACC, lambda e, r=r: (ensure_stock(r), open_symbol(r))) for r in S["recent"][:8]]))
+            body.append(sec_title("صنایع"))
             ig = []
             for gname in INDUSTRIES:
                 ig.append(ft.Container(padding=10, border_radius=13, bgcolor=op(0.035, W),
@@ -1762,24 +2082,11 @@ async def main(page: ft.Page):
                                                              ft.Icon(IC.FACTORY, size=18, color=ACC),
                                                              ft.Text(gname, size=9, color=TXT, text_align=ft.TextAlign.CENTER,
                                                                      max_lines=1)])))
-            out.append(ft.Row(spacing=7, run_spacing=7, wrap=True, rtl=True, controls=ig))
-        else:
-            if grp:
-                res = [s for s in S["stocks"] if GRP.get(s["sym"], "سایر") == grp]
-            else:
-                res = [s for s in S["stocks"] if q in (s["sym"] + " " + s.get("name", "")).lower()]
-            out.append(ft.Row(rtl=True, spacing=6, controls=[
-                pill("✕ بازگشت", False, TXT2, lambda e: (S.update(grp=None, q2=""), setattr(search2, "value", ""), render())),
-                ft.Text(f"{grp or S.get('q2')} • {fa(len(res))} نماد", size=11, color=TXT2, expand=True)]))
-            if S.get("sbusy") and not res:
-                out.append(ft.Row(rtl=True, spacing=8, controls=[
-                    ft.ProgressRing(width=16, height=16, stroke_width=2),
-                    ft.Text("در حال جستجو در TSETMC…", size=10, color=TXT2)]))
-            if res:
-                out += [stock_row(x) for x in res[:120]]
-            elif not S.get("sbusy"):
-                out.append(ft.Text("نتیجه‌ای نیست.", size=11, color=TXT2))
-        return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+            body.append(ft.Row(spacing=7, run_spacing=7, wrap=True, rtl=True, controls=ig))
+            search2_body.controls = body
+        return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=[
+            ft.Container(padding=4, border_radius=16, bgcolor=SURF, border=ft.Border.all(1, LINE), content=search2),
+            search2_col, search2_body])
 
     # ---------- filter tab ----------
     def filter_tab():
@@ -1883,7 +2190,9 @@ async def main(page: ft.Page):
                      repr(S.get("qres")), S.get("qbusy"), S.get("idx_ts"), len(S.get("indexes") or []),
                      S.get("idx_err"), S.get("idx_busy"), len(S.get("idx_hist") or {})]
         elif tab == 1:
-            base += [repr(S.get("chart")), len(S.get("ph") or {}), len(S.get("adjust_ev") or {}),
+            _ch = {k: v for k, v in (S.get("chart") or {}).items()
+                   if not str(k).startswith("_") and k != "visible_candles"}
+            base += [repr(_ch), len(S.get("ph") or {}), len(S.get("adjust_ev") or {}),
                      len(S.get("hb") or []), len(S.get("hfail") or [])]
         elif tab == 2:
             g = S.get("gold") or {}
@@ -1920,7 +2229,7 @@ async def main(page: ft.Page):
         elif tab == 12:
             base += [S.get("ind_sel")]
         elif tab == 13:
-            base += [S.get("ps_sym"), repr(S.get("codal")), repr(S.get("codal_busy"))]
+            base += [S.get("ps_sym"), S.get("ps_q"), repr(S.get("codal")), repr(S.get("codal_busy"))]
         return hash(tuple(str(x) for x in base))
 
     market_pill = ft.Container(padding=ft.Padding(9, 4, 9, 4), border_radius=999, bgcolor=op(0.04, W),
@@ -1930,8 +2239,9 @@ async def main(page: ft.Page):
     refresh_box = ft.Container(content=ft.Icon(IC.REFRESH, size=18, color=ACC), padding=8, border_radius=12,
                                bgcolor=op(0.045, W), border=ft.Border.all(1, LINE), on_click=refresh,
                                tooltip="به‌روزرسانی")
-    nav = ft.Container(padding=ft.Padding(6, 7, 6, 7), border_radius=20, bgcolor=op(0.94, BG2),
-                       border=ft.Border.all(1, LINE))
+    nav = ft.Container(padding=ft.Padding(6, 7, 6, 7), border_radius=22, bgcolor=op(0.95, BG2),
+                       border=ft.Border.all(1, LINE),
+                       shadow=[ft.BoxShadow(blur_radius=18, color=op(0.35, BG), offset=ft.Offset(0, 6))])
     content = ft.Container(expand=True)
     forms_box = ft.Column(spacing=8, visible=False)
     toast_box = ft.Container(visible=False, opacity=0, animate_opacity=200, padding=11,
@@ -1957,6 +2267,17 @@ async def main(page: ft.Page):
     adv = None
     def _render():
         sync_order()
+        _full = bool(S["tab"] == 1 and (S.get("chart") or {}).get("full") and not S.get("sym_view"))
+        try:
+            if _full:
+                header.visible = False; nav.visible = False; forms_box.visible = False; toast_box.visible = False
+                inner.spacing = 0
+                root.padding = ft.Padding(6, 6, 6, 6)
+            else:
+                header.visible = True; nav.visible = True; inner.spacing = 8
+                root.padding = ft.Padding(11, 9, 11, 4)
+        except Exception:
+            pass
         ms, mc = market()
         market_pill.content = ft.Row(spacing=5, controls=[
             ft.Container(width=6, height=6, border_radius=99, bgcolor=mc),
@@ -2088,11 +2409,13 @@ async def main(page: ft.Page):
             adv = ADV.Advanced(dict(S=S, page=page, render=render, toast=toast, persist=persist,
                                     TS=TS, RF=None, fa=fa, money=money, dec=dec, op=op, pill=pill, chip=chip,
                                     sec_title=sec_title, stat=stat, _ic=_ic, IC=IC, BB=BB, SURF=SURF, LINE=LINE,
-                                    TXT=TXT, TXT2=TXT2, GREEN=GREEN, ORANGE=ORANGE, RED=RED, GOLD=GOLD,
+                                    TXT=TXT, TXT2=TXT2, DIM=DIM, CARD=CARD, BG=BG, GREEN=GREEN, ORANGE=ORANGE, RED=RED, GOLD=GOLD,
                                     BLUE=BLUE, ACC=ACC, W=W, chg=chg, is_main=is_main, ratio=ratio,
                                     real_ret=real_ret, GRP=GRP, INDUSTRIES=INDUSTRIES,
                                     ensure_hist=ensure_hist, ensure_quote=ensure_quote,
-                                    blank_stock=blank_stock, refresh_crypto=refresh_crypto))
+                                    blank_stock=blank_stock, refresh_crypto=refresh_crypto,
+                                    match_symbols=match_symbols, ensure_stock=ensure_stock,
+                                    jfmt=jfmt))
         except Exception as _ex:
             try: Path("data/crash.log").write_text("adv init: " + repr(_ex), encoding="utf-8")
             except Exception: pass
@@ -2112,7 +2435,7 @@ async def main(page: ft.Page):
     inner = ft.Column(expand=True, spacing=8, controls=[header, forms_box, content, toast_box, nav])
     root = ft.Container(expand=True, padding=ft.Padding(11, 9, 11, 4),
                         gradient=ft.LinearGradient(begin=ft.Alignment(-1, -1), end=ft.Alignment(1, 1),
-                                                    colors=[BG, BG2, BG]),
+                                                    colors=[BG, "#0A1424", BG2, BG]),
                         content=ft.Row(expand=True, alignment=ft.MainAxisAlignment.CENTER,
                                        vertical_alignment=ft.CrossAxisAlignment.STRETCH,
                                        controls=[ft.Container(expand=True, content=inner)]))

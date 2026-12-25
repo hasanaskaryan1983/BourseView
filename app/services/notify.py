@@ -76,14 +76,19 @@ def send_sms(cfg, text):
 
 
 def notify_all(cfg, subject, body):
-    """ارسال به کانال‌های فعال (ایمیل اگر host پر است، پیامک اگر key پر است).
+    """ارسال به کانال‌هایی که کاربر انتخاب کرده است.
+    کلیدها: use_email (پیش‌فرض روشن اگر ایمیل تنظیم باشد)، use_sms (پیش‌فرض روشن اگر پیامک تنظیم باشد).
     خروجی: list[(channel, ok, message)]"""
     out = []
     cfg = cfg or {}
-    if (cfg.get("email") or {}).get("host"):
-        ok, m = send_email(cfg["email"], subject, body)
+    em = cfg.get("email") or {}
+    sm = cfg.get("sms") or {}
+    want_email = em.get("use", cfg.get("use_email", True))
+    want_sms = sm.get("use", cfg.get("use_sms", True))
+    if want_email and em.get("host"):
+        ok, m = send_email(em, subject, body)
         out.append(("email", ok, m))
-    if (cfg.get("sms") or {}).get("key"):
-        ok, m = send_sms(cfg["sms"], subject + "\n" + body)
+    if want_sms and sm.get("key"):
+        ok, m = send_sms(sm, subject + "\n" + body)
         out.append(("sms", ok, m))
     return out

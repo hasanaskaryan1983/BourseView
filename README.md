@@ -48,7 +48,7 @@ python main.py
   (GetMarketWatch / ClientType / GetClosingPriceDailyList / GetInstrumentSearch)
   + پشتیبان `old.tsetmc.com/tsev2/data/MarketWatchPlus.aspx` و `InstTradeHistory.aspx`
   + رمز ارز از CoinGecko با fallback بایننس
-- `app/services/universe.py` — جهان‌نمای نمادها + گروه صنایع + قیمت‌های مرجع
+- `app/services/universe.py` — جهان‌نمای نمادها و صنایع برای جستجوی محلی (بدون قیمت ساختگی)
 - `app/services/reference.py` — مرجع تأییدشدهٔ میدکو/هم‌گروه‌ها
 - `app/data/` — کش/تاریخچه/دیاگ (gitignore شده)
 

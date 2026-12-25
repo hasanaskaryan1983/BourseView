@@ -209,18 +209,30 @@ def _last_price(c):
 
 
 def resample(candles, tf):
-    """تبدیل کندل روزانه به هفتگی/ماهانه/سالانه. tf: 1d|1w|1M|1y"""
+    """تبدیل کندل روزانه به تایم‌فریم بالاتر.
+    tf: 1d روزانه | 1w هفتگی | 1M ماهانه | 3M سه‌ماهه | 1y سالانه | 2y | 3y | 4y"""
     if tf in ("1d", None, "") or not candles:
         return list(candles)
     out = []
+    try:
+        y0 = int(str(candles[0]["d"])[:4])
+    except Exception:
+        y0 = 0
     for c in candles:
         d = str(c["d"])
+        try:
+            y, m = int(d[:4]), int(d[4:6])
+        except Exception:
+            continue
         if tf == "1w":
-            key = datetime(int(d[:4]), int(d[4:6]), int(d[6:8])).isocalendar()[:2]
+            key = datetime(y, m, int(d[6:8])).isocalendar()[:2]
         elif tf == "1M":
-            key = (d[:6],)
-        elif tf == "1y":
-            key = (d[:4],)
+            key = (y, m)
+        elif tf == "3M":
+            key = (y, (m - 1) // 3 + 1)
+        elif tf in ("1y", "2y", "3y", "4y"):
+            span = int(tf[0])
+            key = ((y - y0) // span,)
         else:
             key = (d,)
         if out and out[-1]["_k"] == key:
@@ -228,8 +240,10 @@ def resample(candles, tf):
             g["h"] = max(g["h"], c["h"]); g["l"] = min(g["l"], c["l"])
             g["c"] = c["c"]; g["last"] = c["last"]; g["d"] = c["d"]
             g["v"] += c["v"]; g["val"] += c.get("val", 0.0); g["trades"] += c.get("trades", 0.0)
+            # تاریخ شروع بازه را نگه می‌داریم تا برچسب محور درست باشد؛ تاریخ پایان آخرین روز است
+            g["d0"] = g.get("d0", g["d"])
         else:
-            g = dict(c); g["_k"] = key
+            g = dict(c); g["_k"] = key; g["d0"] = c["d"]
             out.append(g)
     for g in out:
         g.pop("_k", None)
