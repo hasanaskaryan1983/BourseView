@@ -1,0 +1,1634 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""رادار بازار — اپ ساده و شخصی برای رصد لحظه‌ای TSETMC.
+
+اجرا:
+    python3 server.py            # حالت واقعی، پورت 8552
+    python3 server.py --port 8551
+    python3 server.py --demo     # فقط برای آزمایش رابط و هشدارها با داده ساختگی
+
+داده‌ها دقیقاً از TSETMC خوانده می‌شوند و هر جا داده نبود «—» یا پیام صادقانه نمایش داده می‌شود.
+"""
+import argparse
+import hashlib
+import json
+import math
+import sqlite3
+import sys
+import threading
+import time
+import warnings
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import httpx
+
+warnings.filterwarnings("ignore")
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+DATA.mkdir(parents=True, exist_ok=True)
+INDEX_HTML = ROOT / "index.html"
+FONT_PATH = ROOT.parent / "app" / "assets" / "fonts" / "Vazirmatn-Regular.ttf"
+
+DEMO = False
+DB_PATH = DATA / "radar.db"
+DIAG_PATH = DATA / "diag.txt"
+
+CDN = "https://cdn.tsetmc.com/api"
+HDR = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.6",
+    "Referer": "https://main.tsetmc.com/",
+    "Origin": "https://main.tsetmc.com",
+}
+HAMT = 1e13          # ۱ همت = هزار میلیارد تومان = ۱۰^۱۳ ریال
+WATCH_Q_ALL = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
+               "&withBestLimits=true&hEven=0&RefID=0" +
+               "".join(f"&paperTypes%5B{i}%5D={i + 1}" for i in range(9)))
+# فقط سهام (paperTypes=1) تا حجم پاسخ کمتر شود؛ اگر کمتر از ۳۰ سهم برگشت، نسخهٔ کامل خوانده می‌شود.
+WATCH_Q_STOCK = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
+                 "&withBestLimits=true&hEven=0&RefID=0&paperTypes%5B0%5D=1")
+BLOCK_URLS = [
+    CDN + "/ClosingPrice/GetTradeTop/Block/0/50",
+    CDN + "/ClosingPrice/GetTradeTop/Block/1/50",
+    CDN + "/Trade/GetBlockTransactions/0/50",
+    "https://old.tsetmc.com/tsev2/data/BlockTransactions.aspx",
+    "https://old.tsetmc.com/tsev2/excel/BlockTransactions.aspx?d=0",
+]
+PERIODS = [("1d", 1), ("1w", 5), ("2w", 10), ("3w", 15), ("1m", 21),
+           ("2m", 42), ("3m", 63), ("6m", 126), ("1y", 252)]
+DEFAULTS = {
+    "alert_queue": True,
+    "alert_smart": True,
+    "alert_vol": True,
+    "alert_block": True,
+    "queue_drop_pct": 30.0,
+    "queue_window": 30,
+    "queue_min_hamt": 0.5,
+    "smart_window": 180,
+    "smart_min_hamt": 1.0,
+    "vol_mult": 2.0,
+    "vol_min_hamt": 2.0,
+    "prefetch_auto": True,
+    "poll_interval": 3,
+}
+
+TZ_TEHRAN = timezone(timedelta(hours=3, minutes=30))
+try:
+    from zoneinfo import ZoneInfo
+    TZ_TEHRAN = ZoneInfo("Asia/Tehran")
+except Exception:
+    pass
+
+LOCK = threading.RLock()
+STATE = {
+    "status": "در حال اتصال به TSETMC…",
+    "last_update": None,
+    "last_ts": 0,
+    "market_open": False,
+    "watch_rows": 0,
+    "stocks": 0,
+    "counts": {},
+    "sell_queues": [],
+    "buy_queues": [],
+    "smart_in": [],
+    "smart_out": [],
+    "volume": [],
+    "blocks": [],
+    "block_status": {"ok": False, "msg": "هنوز بررسی نشده", "ts": None},
+    "alerts_recent": [],
+    "day": {},
+    "max_alert_id": 0,
+    "phase": "",
+}
+QHIST = {}          # code -> deque[(ts, queue_vol, queue_price, kind)]
+FLOWHIST = {}       # code -> deque[(ts, net_hamt)]
+COOL = {}           # (code, kind) -> ts
+VOL_ALERTED = set() # (day_even, code)
+FLOW_ALERTED_DAY = set()
+UNIVERSE = {}       # code -> (sym, name)
+PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0,
+        "day": "", "msg": "", "started": None, "finished": None}
+PREP_RUNNING = [False]
+AVG_CACHE = {"day": "", "avg": {}}
+TOPS_CACHE = {}
+CFG = dict(DEFAULTS)
+SETTINGS_LOADED = [False]
+
+
+# ---------------------------------------------------------------- utilities
+def now_tehran():
+    return datetime.now(TZ_TEHRAN)
+
+
+def day_even(dt=None):
+    return int((dt or now_tehran()).strftime("%Y%m%d"))
+
+
+def day_str(dt=None):
+    return (dt or now_tehran()).strftime("%Y-%m-%d")
+
+
+def num(x, default=0.0):
+    try:
+        v = float(str(x).replace(",", "").strip())
+        return v if math.isfinite(v) else default
+    except Exception:
+        return default
+
+
+def is_stock(it):
+    """فقط سهم عادی (بورس/فرابورس/نوآفرین)؛ صندوق/آتی/اختیار/حق تقدم کنار گذاشته می‌شود."""
+    isin = str(it.get("insID") or it.get("cIsin") or "").upper()
+    if isin.startswith("IRO1") or isin.startswith("IRO5"):
+        return True
+    if isin:
+        return False
+    sym = str(it.get("lVal18AFC") or "").strip()
+    return bool(sym) and len(sym) <= 8 and not any(c.isdigit() for c in sym) and not sym.endswith("ح")
+
+
+def market_hours(dt=None):
+    dt = dt or now_tehran()
+    if dt.weekday() in (3, 4):  # پنجشنبه/جمعه
+        return False
+    mins = dt.hour * 60 + dt.minute
+    return 8 * 60 + 50 <= mins <= 13 * 60 + 10
+
+
+# ---------------------------------------------------------------- DB
+def db():
+    con = sqlite3.connect(DB_PATH, timeout=15)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout=8000")
+    return con
+
+
+def init_db():
+    with db() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS hist(code TEXT PRIMARY KEY, sym TEXT, name TEXT, updated TEXT, rows TEXT);
+        CREATE TABLE IF NOT EXISTS cthist(code TEXT PRIMARY KEY, sym TEXT, name TEXT, updated TEXT, rows TEXT);
+        CREATE TABLE IF NOT EXISTS day(code TEXT PRIMARY KEY, dEven INTEGER, data TEXT);
+        CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, day INTEGER,
+            kind TEXT, sym TEXT, name TEXT, code TEXT, msg TEXT, data TEXT);
+        CREATE TABLE IF NOT EXISTS blocks(h TEXT PRIMARY KEY, ts REAL, day INTEGER, data TEXT);
+        """)
+    try:
+        with db() as con:
+            r = con.execute("SELECT COALESCE(MAX(id),0) FROM alerts").fetchone()
+            STATE["max_alert_id"] = int(r[0] or 0)
+    except Exception:
+        pass
+
+
+def kv_get(k, default=None):
+    try:
+        with db() as con:
+            r = con.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+        return json.loads(r[0]) if r else default
+    except Exception:
+        return default
+
+
+def kv_set(k, v):
+    try:
+        with db() as con:
+            con.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                        (k, json.dumps(v, ensure_ascii=False)))
+    except Exception:
+        pass
+
+
+def load_cfg():
+    raw = kv_get("settings", {})
+    cfg = dict(DEFAULTS)
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if k in cfg:
+                try:
+                    cfg[k] = type(DEFAULTS[k])(v) if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool) else bool(v) if isinstance(DEFAULTS[k], bool) else v
+                except Exception:
+                    pass
+    CFG.clear()
+    CFG.update(cfg)
+    SETTINGS_LOADED[0] = True
+    return CFG
+
+
+def save_cfg(new):
+    cfg = dict(DEFAULTS)
+    for k, dv in DEFAULTS.items():
+        if k in new:
+            try:
+                cfg[k] = bool(new[k]) if isinstance(dv, bool) else (type(dv)(new[k]) if isinstance(dv, (int, float)) else new[k])
+            except Exception:
+                cfg[k] = dv
+    cfg["queue_window"] = max(5, min(300, int(cfg["queue_window"])))
+    cfg["smart_window"] = max(10, min(1800, int(cfg["smart_window"])))
+    cfg["queue_drop_pct"] = max(5.0, min(95.0, float(cfg["queue_drop_pct"])))
+    cfg["queue_min_hamt"] = max(0.0, float(cfg["queue_min_hamt"]))
+    cfg["smart_min_hamt"] = max(0.01, float(cfg["smart_min_hamt"]))
+    cfg["vol_mult"] = max(1.1, float(cfg["vol_mult"]))
+    cfg["vol_min_hamt"] = max(0.0, float(cfg["vol_min_hamt"]))
+    cfg["poll_interval"] = max(2, min(15, int(cfg["poll_interval"])))
+    kv_set("settings", cfg)
+    CFG.clear()
+    CFG.update(cfg)
+    return cfg
+
+
+def cfg_effective():
+    c = dict(CFG if SETTINGS_LOADED[0] else load_cfg())
+    if DEMO:
+        c.update(queue_window=6, queue_min_hamt=0.05, smart_window=8, smart_min_hamt=0.05, vol_min_hamt=0.05)
+    return c
+
+
+# ---------------------------------------------------------------- HTTP fetch
+def get_json(url, timeout=20, retries=2):
+    last = None
+    for a in range(retries + 1):
+        try:
+            with httpx.Client(headers=HDR, timeout=timeout, follow_redirects=True, verify=False) as c:
+                r = c.get(url)
+                r.raise_for_status()
+                return r.json()
+        except Exception as e:
+            last = e
+            if a < retries:
+                time.sleep(0.6 * (2 ** a))
+    raise last
+
+
+def get_text(url, timeout=20, retries=1):
+    last = None
+    for a in range(retries + 1):
+        try:
+            with httpx.Client(headers=HDR, timeout=timeout, follow_redirects=True, verify=False) as c:
+                r = c.get(url)
+                r.raise_for_status()
+                return r.text
+        except Exception as e:
+            last = e
+            if a < retries:
+                time.sleep(0.6)
+    raise last
+
+
+def parse_watch(items, ct_map=None):
+    """پارس دیده‌بان CDN به ردیف‌های تمیز. صف از blDs سطح ۱ خوانده می‌شود."""
+    out = []
+    ct_map = ct_map or {}
+    for it in items or []:
+        try:
+            if not isinstance(it, dict):
+                continue
+            sym = str(it.get("lVal18AFC") or "").strip()
+            code = str(it.get("insCode") or "").strip()
+            if not code or not sym or not is_stock(it):
+                continue
+            last = num(it.get("pDrCotVal")) or num(it.get("pClosing"))
+            close = num(it.get("pClosing")) or last
+            if last <= 0 or close <= 0:
+                continue
+            yest = num(it.get("priceYesterday")) or close
+            pmax = num(it.get("pmax") or it.get("pMax"))
+            pmin = num(it.get("pmin") or it.get("pMin"))
+            vol = num(it.get("qTotTran5J"))
+            val = num(it.get("qTotCap"))
+            d_even = int(num(it.get("dEven")))
+            h_even = int(num(it.get("hEven")))
+            # بهترین خرید/فروش از blDs
+            bid_p = bid_q = ask_p = ask_q = 0.0
+            bl = it.get("blDs") or it.get("blDsList") or []
+            best_n = 99
+            for lv in bl if isinstance(bl, list) else []:
+                if not isinstance(lv, dict):
+                    continue
+                n = num(lv.get("n"), 99)
+                if n < best_n:
+                    best_n = n
+                    bid_p = num(lv.get("pmd")); bid_q = num(lv.get("qmd"))
+                    ask_p = num(lv.get("pmo")); ask_q = num(lv.get("qmo"))
+            queue = None
+            qvol = qp = 0.0
+            if pmin > 0 and ask_q > 0 and last <= pmin * 1.0005 and (ask_p <= pmin * 1.0005 or ask_p == 0):
+                queue, qvol, qp = "sell", ask_q, pmin
+            elif pmax > 0 and bid_q > 0 and last >= pmax * 0.9995 and (bid_p >= pmax * 0.9995 or bid_p == 0):
+                queue, qvol, qp = "buy", bid_q, pmax
+            c = ct_map.get(code) or {}
+            bi = num(c.get("bi_v")); si = num(c.get("si_v"))
+            bn = num(c.get("bn_v")); sn = num(c.get("sn_v"))
+            net_i_vol = bi - si
+            net_i_val = net_i_vol * last
+            out.append({
+                "code": code, "sym": sym, "name": str(it.get("lVal30") or sym).strip(),
+                "last": last, "close": close, "yest": yest, "pmax": pmax, "pmin": pmin,
+                "d": round((last / yest - 1) * 100, 2) if yest else 0.0,
+                "dc": round((close / yest - 1) * 100, 2) if yest else 0.0,
+                "vol": vol, "val": val, "dEven": d_even, "hEven": h_even,
+                "bid_p": bid_p, "bid_q": bid_q, "ask_p": ask_p, "ask_q": ask_q,
+                "queue": queue, "qvol": qvol, "qprice": qp,
+                "bi_v": bi, "si_v": si, "bn_v": bn, "sn_v": sn,
+                "net_i_vol": net_i_vol, "net_i_val": net_i_val,
+                "net_i_hamt": round(net_i_val / HAMT, 4),
+                "ratio_i": round(bi / (bi + si), 3) if (bi + si) > 0 else None,
+                "ct": bool(c),
+            })
+        except Exception:
+            continue
+    return out
+
+
+def fetch_watch():
+    try:
+        d = get_json(CDN + WATCH_Q_STOCK, timeout=10, retries=1)
+        items = d.get("marketwatch") or d.get("marketWatch") or []
+        if sum(1 for it in items if isinstance(it, dict) and is_stock(it)) >= 30:
+            return items
+    except Exception:
+        pass
+    d = get_json(CDN + WATCH_Q_ALL, timeout=15, retries=1)
+    return d.get("marketwatch") or d.get("marketWatch") or []
+
+
+def parse_ct_all(d):
+    items = (d or {}).get("clientTypeAllDto") or (d or {}).get("clientType") or []
+    out = {}
+    for it in items:
+        try:
+            code = str(it.get("insCode") or "").strip()
+            if not code:
+                continue
+            out[code] = {
+                "bi_v": num(it.get("buy_I_Volume")), "si_v": num(it.get("sell_I_Volume")),
+                "bn_v": num(it.get("buy_N_Volume")), "sn_v": num(it.get("sell_N_Volume")),
+                "bi_c": num(it.get("buy_CountI")), "si_c": num(it.get("sell_CountI")),
+                "bn_c": num(it.get("buy_CountN")), "sn_c": num(it.get("sell_CountN")),
+            }
+        except Exception:
+            continue
+    return out
+
+
+def fetch_ct_all():
+    return parse_ct_all(get_json(CDN + "/ClientType/GetClientTypeAll", timeout=20))
+
+
+def fetch_hist(code, days=520):
+    j = get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/{code}/{days}", timeout=18, retries=1)
+    items = j.get("closingPriceDaily") or j.get("closingPriceDailyList") or []
+    rows = []
+    for it in items:
+        try:
+            d = int(num(it.get("dEven")))
+            c = num(it.get("pClosing")) or num(it.get("pDrCotVal"))
+            v = num(it.get("qTotTran5J"))
+            val = num(it.get("qTotCap"))
+            if d > 19000000 and c > 0:
+                rows.append([d, c, v, val])
+        except Exception:
+            continue
+    rows.sort(key=lambda x: x[0])
+    # حذف تکراری بر اساس تاریخ
+    dedup = []
+    for r in rows:
+        if dedup and dedup[-1][0] == r[0]:
+            dedup[-1] = r
+        else:
+            dedup.append(r)
+    return dedup[-days:]
+
+
+def fetch_ct_hist(code):
+    j = get_json(f"{CDN}/ClientType/GetClientTypeHistory/{code}", timeout=18, retries=1)
+    items = j.get("clientType") or []
+    rows = []
+    for it in items:
+        try:
+            d = int(num(it.get("recDate") or it.get("dEven")))
+            if d < 19000000:
+                continue
+            has_val = ("buy_I_Value" in it) or ("sell_I_Value" in it)
+            if has_val:
+                net_val = num(it.get("buy_I_Value")) - num(it.get("sell_I_Value"))
+            else:
+                net_val = None
+            net_vol = num(it.get("buy_I_Volume")) - num(it.get("sell_I_Volume"))
+            rows.append([d, net_val, net_vol])
+        except Exception:
+            continue
+    rows.sort(key=lambda x: x[0])
+    return rows[-300:]
+
+
+def fetch_blocks(timeout=6):
+    """تلاش برای خواندن معاملات بلوکی از منابع شناخته‌شده؛ اگر هیچ‌کدام پاسخ نداد صادقانه «ناموجود» برمی‌گردد."""
+    errors = []
+    rows = None
+    for url in BLOCK_URLS:
+        try:
+            txt = get_text(url, timeout=timeout, retries=0)
+            if not txt or not txt.strip():
+                errors.append("خالی")
+                continue
+            rows = None
+            st = txt.lstrip()[:1]
+            if st in "[{":
+                try:
+                    j = json.loads(txt)
+                    lst = None
+                    if isinstance(j, list):
+                        lst = j
+                    elif isinstance(j, dict):
+                        for v in j.values():
+                            if isinstance(v, list) and v and isinstance(v[0], dict):
+                                lst = v
+                                break
+                    if lst:
+                        rows = []
+                        for it in lst:
+                            if not isinstance(it, dict):
+                                continue
+                            inst = it.get("instrument") if isinstance(it.get("instrument"), dict) else {}
+                            g = lambda *ks: next((it.get(k) for k in ks if it.get(k) not in (None, "")), None) or \
+                                            next((inst.get(k) for k in ks if inst.get(k) not in (None, "")), None)
+                            sym = str(g("lVal18AFC", "symbol", "sym", "lVal18", "l18") or "").strip()
+                            qty = num(g("qTitTran", "qTotTran5J", "volume", "qty", "quantity", "tvol"))
+                            if not sym or qty <= 0:
+                                continue
+                            price = num(g("pTran", "price", "pClosing", "last", "pl", "pc"))
+                            val = num(g("value", "qTotCap", "tval", "val"))
+                            if val <= 0 and price > 0:
+                                val = qty * price
+                            rows.append({"sym": sym, "name": str(g("lVal30", "name") or sym).strip(),
+                                         "qty": qty, "price": price, "val_rials": val,
+                                         "raw": it})
+                        if rows:
+                            break
+                except Exception as e:
+                    errors.append(f"json:{type(e).__name__}")
+                    continue
+            errors.append("فرمت ناشناخته")
+        except Exception as e:
+            errors.append(f"net:{type(e).__name__}")
+            continue
+    if rows:
+        return True, "ok", rows
+    return False, "منبع معاملات بلوکی در دسترس نیست (" + "، ".join(sorted(set(errors))[:3]) + ")", []
+
+
+# ---------------------------------------------------------------- demo data
+DEMO_SYMS = [
+    ("خودرو", "ایران خودرو"), ("فولاد", "فولاد مبارکه"), ("فملی", "ملی صنایع مس"),
+    ("وبملت", "بانک ملت"), ("شستا", "سرمایه‌گذاری تامین اجتماعی"), ("کگل", "گل گهر"),
+    ("فخوز", "فولاد خوزستان"), ("خساپا", "سایپا"), ("فنرسا", "فنرسا"),
+    ("وبصادر", "بانک صادرات"), ("کچاد", "چادرملو"), ("فایرا", "آلومینیوم ایران"),
+    ("مبینا", "مبینا"), ("اخابر", "مخابرات ایران"), ("همراه", "همراه اول"),
+    ("شپنا", "پالایش نفت اصفهان"), ("شتران", "پالایش نفت تهران"), ("کروی", "سرمایه‌گذاری توسعه روی"),
+    ("فارس", "صنایع پتروشیمی خلیج فارس"), ("تاپیکو", "تامین سرمایه‌گذاری امید"),
+    ("وغدیر", "سرمایه‌گذاری غدیر"), ("کرماشا", "پتروشیمی کرمانشاه"), ("بوعلی", "پتروشیمی بوعلی"),
+    ("دسبحا", "سیمان سبزوار"), ("ستران", "سیمان تهران"), ("خودرو", "ایران خودرو"),
+]
+DEMO_STATE = {"tick": 0, "prices": {}, "base_vol": {}, "ct": {}, "queue": {}, "blocks": []}
+DEMO_LOCK = threading.Lock()
+
+
+def demo_init():
+    with DEMO_LOCK:
+        DEMO_STATE["tick"] = 0
+        DEMO_STATE["prices"] = {}
+        DEMO_STATE["base_vol"] = {}
+        DEMO_STATE["ct"] = {}
+        DEMO_STATE["queue"] = {}
+        DEMO_STATE["blocks"] = []
+    today = day_even()
+    with db() as con:
+        for i, (sym, name) in enumerate([(s, n) for s, n in DEMO_SYMS]):
+            pass
+        # تاریخچه ساختگی ۵۲۰ روزه
+        base_syms = []
+        seen = set()
+        for sym, name in DEMO_SYMS:
+            if sym in seen:
+                continue
+            seen.add(sym)
+            base_syms.append((sym, name))
+        with db() as con:
+            for idx, (sym, name) in enumerate(base_syms):
+                code = str(10000000000000000 + idx)
+                seed = (idx + 3) * 7919
+                price = 1500 + idx * 900
+                rows = []
+                ctrows = []
+                cal = datetime(2024, 1, 1)
+                cnt = 0
+                start_ct = None
+                while cnt < 520:
+                    if cal.weekday() not in (3, 4):
+                        seed = (seed * 1103515245 + 12345) % 2147483648
+                        change = ((seed % 2001) - 950) / 10000.0
+                        if idx % 5 == 0:
+                            change = (change - 0.002)
+                        price = max(100.0, price * (1 + change))
+                        v = int((3_000_000 + (seed % 20_000_000)) * (1 + (idx % 4) * 0.3))
+                        rows.append([int(cal.strftime("%Y%m%d")), round(price, 1), v, v * price])
+                        if cnt >= 250:
+                            nv = ((seed % 1000) - 450) * 500000.0
+                            if idx % 3 == 0:
+                                nv = abs(nv) + 800_000_000
+                            elif idx % 3 == 1:
+                                nv = -abs(nv) - 500_000_000
+                            ctrows.append([int(cal.strftime("%Y%m%d")), nv, nv / max(price, 1)])
+                        cnt += 1
+                    cal += timedelta(days=1)
+                con.execute("INSERT INTO hist(code,sym,name,updated,rows) VALUES(?,?,?,?,?) "
+                            "ON CONFLICT(code) DO UPDATE SET sym=excluded.sym,name=excluded.name,updated=excluded.updated,rows=excluded.rows",
+                            (code, sym, name, day_str(), json.dumps(rows)))
+                con.execute("INSERT INTO cthist(code,sym,name,updated,rows) VALUES(?,?,?,?,?) "
+                            "ON CONFLICT(code) DO UPDATE SET sym=excluded.sym,name=excluded.name,updated=excluded.updated,rows=excluded.rows",
+                            (code, sym, name, day_str(), json.dumps(ctrows)))
+                with DEMO_LOCK:
+                    DEMO_STATE["prices"][code] = price
+                    DEMO_STATE["base_vol"][code] = sum(r[2] for r in rows[-32:-2]) / 30.0
+                    pmin = round(price * 0.95, 0)
+                    pmax = round(price * 1.05, 0)
+                    DEMO_STATE["queue"][code] = {"initial": None, "pmin": pmin, "pmax": pmax}
+        kv_set("prep", {"status": "done", "done": len(base_syms), "total": len(base_syms),
+                        "ok_hist": len(base_syms), "ok_ct": len(base_syms), "day": day_str(),
+                        "msg": "داده آزمایشی", "started": time.time(), "finished": time.time()})
+        kv_set("prep_day", day_str())
+        with LOCK:
+            PREP.update({"status": "done", "done": len(base_syms), "total": len(base_syms),
+                         "ok_hist": len(base_syms), "ok_ct": len(base_syms), "day": day_str(),
+                         "msg": "داده آزمایشی"})
+
+
+def demo_tick():
+    """یک اسنپ‌شات ساختگی می‌سازد و روند صف/پول/حجم را طوری تغییر می‌دهد که هشدارها تست شوند."""
+    with DEMO_LOCK:
+        DEMO_STATE["tick"] += 1
+        tick = DEMO_STATE["tick"]
+        base_syms = []
+        seen = set()
+        for sym, name in DEMO_SYMS:
+            if sym in seen:
+                continue
+            seen.add(sym)
+            base_syms.append((sym, name))
+        items = []
+        ct_map = {}
+        today = day_even()
+        blocks = []
+        for idx, (sym, name) in enumerate(base_syms):
+            code = str(10000000000000000 + idx)
+            st = DEMO_STATE["queue"][code]
+            seed = (idx + 5) * 104729 + tick * 7919
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            price = DEMO_STATE["prices"].get(code, 5000)
+            pmin, pmax = st["pmin"], st["pmax"]
+            yest = round(price, 1)
+            vol = int(DEMO_STATE["base_vol"][code] * (0.15 + 0.05 * tick + (idx % 3) * 0.1))
+            last = round(price * (1 + (((seed % 400) - 195) / 10000.0)), 0)
+            bid_p = last - 1; bid_q = 100000 + (seed % 900000)
+            ask_p = last + 1; ask_q = 100000 + (seed % 800000)
+            queue = None; qvol = 0; qp = 0
+            pmin = round(price * 0.95); pmax = round(price * 1.05)
+            if idx in (0, 1, 3):  # صف فروش در حال جمع شدن (چرخه‌ای برای نمایش)
+                if st.get("initial") is None:
+                    st["initial"] = int(20_000_000 + idx * 9_000_000)
+                    st["start"] = tick
+                age = tick - st.get("start", tick)
+                left = max(0, int(st["initial"] * max(0.0, 1 - age * 0.11)))
+                if left > 0:
+                    last = pmin; ask_p = pmin; ask_q = left; queue = "sell"; qvol = left; qp = pmin
+                else:
+                    st["initial"] = None
+            elif idx in (4, 5):  # صف خرید در حال ریختن (چرخه‌ای برای نمایش)
+                if st.get("initial") is None:
+                    st["initial"] = int(25_000_000 + idx * 6_000_000)
+                    st["start"] = tick
+                age = tick - st.get("start", tick)
+                left = max(0, int(st["initial"] * max(0.0, 1 - age * 0.11)))
+                if left > 0:
+                    last = pmax; bid_p = pmax; bid_q = left; queue = "buy"; qvol = left; qp = pmax
+                else:
+                    st["initial"] = None
+            # حجم جهشی برای نماد ۶
+            if idx == 6:
+                vol = int(DEMO_STATE["base_vol"][code] * (1.2 + tick * 0.5))
+            # پول حقیقی
+            bi = int(vol * (0.45 + 0.02 * (idx % 5)))
+            si = int(vol * (0.45 - 0.02 * (idx % 5)))
+            if idx in (7, 8):
+                bi = int(vol * 0.72 + tick * 140_000_000)
+                si = int(vol * 0.28)
+            if idx in (9, 10):
+                si = int(vol * 0.70 + tick * 120_000_000)
+                bi = int(vol * 0.30)
+            if queue == "sell":
+                last = pmin
+            if queue == "buy":
+                last = pmax
+            d = round((last / yest - 1) * 100, 2) if yest else 0
+            items.append({
+                "lVal18AFC": sym, "lVal30": name, "insCode": code,
+                "insID": "IRO1DEMO" + str(idx).zfill(3), "dEven": today,
+                "hEven": int(now_tehran().strftime("%H%M%S")),
+                "pDrCotVal": last, "pClosing": last, "priceYesterday": yest,
+                "pmax": pmax, "pmin": pmin, "qTotTran5J": vol,
+                "qTotCap": vol * last, "zTotTran": int(vol / 2000) + 100,
+                "blDs": [{"n": 1, "pmd": bid_p, "qmd": bid_q, "pmo": ask_p, "qmo": ask_q}],
+            })
+            ct_map[code] = {"bi_v": bi, "si_v": si, "bn_v": int(vol * 0.1), "sn_v": int(vol * 0.12),
+                            "bi_c": 100, "si_c": 90, "bn_c": 5, "sn_c": 4}
+        if tick % 9 == 0:
+            for j, (sym, name, idx) in enumerate([("فولاد", "فولاد مبارکه", 1), ("کگل", "گل گهر", 5)]):
+                code = str(10000000000000000 + idx)
+                qty = 8_000_000 + j * 3_000_000
+                pr = round(DEMO_STATE["prices"].get(code, 5000) * 0.97)
+                blocks.append({"sym": sym, "name": name, "qty": qty, "price": pr,
+                               "val_rials": qty * pr, "val_hamt": round(qty * pr / HAMT, 2),
+                               "time": now_tehran().strftime("%H:%M:%S"),
+                               "primary": f"demo-{tick}-{j}"})
+        DEMO_STATE["blocks"].extend(blocks)
+        DEMO_STATE["blocks"] = DEMO_STATE["blocks"][-40:]
+        return items, ct_map
+
+
+# ---------------------------------------------------------------- alert persistence
+def add_alert(kind, sym, name, code, msg, extra=None, data=None):
+    ts = time.time()
+    de = day_even()
+    with db() as con:
+        cur = con.execute("INSERT INTO alerts(ts,day,kind,sym,name,code,msg,data) VALUES(?,?,?,?,?,?,?,?)",
+                          (ts, de, kind, sym, name, code, msg, json.dumps(data or {}, ensure_ascii=False)))
+        aid = cur.lastrowid
+    alert = {"id": aid, "ts": ts, "time": datetime.fromtimestamp(ts, TZ_TEHRAN).strftime("%H:%M:%S"),
+             "day": de, "kind": kind, "sym": sym, "name": name, "code": code, "msg": msg,
+             "data": data or {}}
+    with LOCK:
+        STATE["alerts_recent"].insert(0, alert)
+        STATE["alerts_recent"] = STATE["alerts_recent"][:150]
+        STATE["max_alert_id"] = max(STATE["max_alert_id"], aid)
+    return alert
+
+
+def cooldown_ok(key, seconds):
+    t = time.time()
+    if t - COOL.get(key, 0) < seconds:
+        return False
+    COOL[key] = t
+    return True
+
+
+# ---------------------------------------------------------------- history prefetch
+def prefetch_worker(force=False):
+    if DEMO:
+        return
+    if PREP_RUNNING[0]:
+        return
+    PREP_RUNNING[0] = True
+    started = time.time()
+    try:
+        today = day_str()
+        prev = kv_get("prep", {}) or {}
+        if not force and prev.get("day") == today and prev.get("status") == "done":
+            with LOCK:
+                PREP.update(prev)
+            PREP_RUNNING[0] = False
+            return
+        with LOCK:
+            PREP.update({"status": "running", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0,
+                         "day": today, "msg": "دریافت فهرست نمادها...", "started": started,
+                         "finished": None})
+        items = fetch_watch()
+        rows = parse_watch(items)
+        univ = [(r["code"], r["sym"], r["name"]) for r in rows]
+        with LOCK:
+            PREP["total"] = len(univ)
+            PREP["msg"] = f"دریافت تاریخچه ۰ از {len(univ)}"
+        existing = {}
+        with db() as con:
+            for code, sym, name, upd in con.execute("SELECT code,sym,name,updated FROM hist"):
+                existing.setdefault(code, {})["hist"] = upd
+            for code, sym, name, upd in con.execute("SELECT code,sym,name,updated FROM cthist"):
+                existing.setdefault(code, {})["ct"] = upd
+        done = ok_h = ok_c = 0
+
+        def work(t):
+            code, sym, name = t
+            have = existing.get(code, {})
+            h = have.get("hist") == today
+            c = have.get("ct") == today
+            hrows = crows = None
+            he = ce = None
+            if not h:
+                try:
+                    hrows = fetch_hist(code, 520)
+                except Exception as e:
+                    he = type(e).__name__
+            if not c:
+                try:
+                    crows = fetch_ct_hist(code)
+                except Exception as e:
+                    ce = type(e).__name__
+            return code, sym, name, h, c, hrows, crows, he, ce
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for code, sym, name, h, c, hrows, crows, he, ce in ex.map(work, univ):
+                try:
+                    with db() as con:
+                        if hrows:
+                            con.execute("INSERT INTO hist(code,sym,name,updated,rows) VALUES(?,?,?,?,?) "
+                                        "ON CONFLICT(code) DO UPDATE SET sym=excluded.sym,name=excluded.name,updated=excluded.updated,rows=excluded.rows",
+                                        (code, sym, name, today, json.dumps(hrows)))
+                        if crows:
+                            con.execute("INSERT INTO cthist(code,sym,name,updated,rows) VALUES(?,?,?,?,?) "
+                                        "ON CONFLICT(code) DO UPDATE SET sym=excluded.sym,name=excluded.name,updated=excluded.updated,rows=excluded.rows",
+                                        (code, sym, name, today, json.dumps(crows)))
+                        if h:
+                            ok_h += 1
+                        if c:
+                            ok_c += 1
+                        if hrows:
+                            ok_h += 1
+                        if crows:
+                            ok_c += 1
+                except Exception:
+                    pass
+                done += 1
+                if done % 5 == 0 or done == len(univ):
+                    with LOCK:
+                        PREP.update({"done": done, "ok_hist": ok_h, "ok_ct": ok_c,
+                                     "msg": f"تاریخچه {done} از {len(univ)} نماد"})
+        status = "done" if ok_h > 0 else "error"
+        msg = "آماده" if ok_h > 0 else "دریافت تاریخچه ناموفق بود"
+        with LOCK:
+            PREP.update({"status": status, "done": done, "total": len(univ), "ok_hist": ok_h,
+                         "ok_ct": ok_c, "day": today, "msg": msg,
+                         "started": started, "finished": time.time()})
+            TOPS_CACHE.clear()
+            AVG_CACHE["day"] = ""
+        kv_set("prep", dict(PREP))
+        kv_set("prep_day", today)
+        with db() as con:
+            for code, sym, name, *_ in univ:
+                pass
+        UNIVERSE_SAVE(univ)
+    except Exception as e:
+        with LOCK:
+            PREP.update({"status": "error", "msg": f"خطای تاریخچه: {type(e).__name__}", "finished": time.time()})
+        kv_set("prep", dict(PREP))
+    finally:
+        PREP_RUNNING[0] = False
+
+
+def UNIVERSE_SAVE(univ):
+    try:
+        kv_set("universe", [[c, s, n] for c, s, n in univ])
+    except Exception:
+        pass
+        pass
+
+
+def load_universe():
+    u = kv_get("universe", []) or []
+    for c, s, n in u:
+        UNIVERSE[c] = (s, n)
+
+
+def maybe_start_prefetch(force=False):
+    if DEMO:
+        return
+    if PREP_RUNNING[0]:
+        return
+    today = day_str()
+    prev = kv_get("prep", {}) or {}
+    if not force and prev.get("day") == today and prev.get("status") == "done":
+        with LOCK:
+            if PREP.get("status") != "done":
+                PREP.update(prev)
+        return
+    threading.Thread(target=prefetch_worker, args=(force,), daemon=True).start()
+
+
+# ---------------------------------------------------------------- monitor
+def process_snapshot(rows, ct_map, blocks=None):
+    t = time.time()
+    cfg = cfg_effective()
+    de = day_even()
+    # ادغام ct در ردیف‌ها
+    for r in rows:
+        c = ct_map.get(r["code"])
+        if c:
+            bi, si = num(c.get("bi_v")), num(c.get("si_v"))
+            r.update(bi_v=bi, si_v=si, bn_v=num(c.get("bn_v")), sn_v=num(c.get("sn_v")),
+                     net_i_vol=bi - si,
+                     net_i_val=(bi - si) * r["last"],
+                     net_i_hamt=round((bi - si) * r["last"] / HAMT, 4),
+                     ratio_i=round(bi / (bi + si), 3) if (bi + si) > 0 else None, ct=True)
+    # آستانه حجم از تاریخچه
+    avgs = get_avg30()
+    sell_list, buy_list, smart_rows, vol_rows, smart_in, smart_out = [], [], [], [], [], []
+    day_snap = {}
+    for r in rows:
+        code, sym, name = r["code"], r["sym"], r["name"]
+        UNIVERSE[code] = (sym, name)
+        q = r["queue"]
+        qv = r["qvol"]
+        # نگهداری تاریخچهٔ صف
+        if q:
+            dq = QHIST.setdefault(code, deque(maxlen=120))
+            dq.append((t, qv, r["qprice"], q, r["last"]))
+            old = None
+            for item in dq:
+                if t - item[0] >= cfg["queue_window"]:
+                    old = item
+                else:
+                    break
+            drop = None
+            if old and old[3] == q and old[2] > 0 and qv < old[1]:
+                drop = 1 - qv / old[1]
+                absorbed = (old[1] - qv) * r["qprice"]
+                if cfg["alert_queue"] and drop * 100 >= cfg["queue_drop_pct"] and absorbed / HAMT >= cfg["queue_min_hamt"]:
+                    kind = "sell_collect" if q == "sell" else "buy_collapse"
+                    if cooldown_ok((code, kind), 480):
+                        if q == "sell":
+                            msg = f"صف فروش {sym} در حال جمع شدن است؛ {round(drop * 100)}٪ از صف در {cfg['queue_window']} ثانیه جمع شد ({absorbed / HAMT:.2f} همت)"
+                        else:
+                            msg = f"صف خرید {sym} در حال ریختن است؛ {round(drop * 100)}٪ از صف در {cfg['queue_window']} ثانیه کم شد ({absorbed / HAMT:.2f} همت)"
+                        add_alert(kind, sym, name, code, msg,
+                                  data={"drop_pct": round(drop * 100, 1), "absorbed_hamt": round(absorbed / HAMT, 2),
+                                        "queue_left_m": round(qv / 1e6, 1), "price": r["last"]})
+            rec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
+                   "qvol_m": round(qv / 1e6, 2), "qval_hamt": round(qv * r["qprice"] / HAMT, 3),
+                   "drop": round(drop * 100, 1) if drop is not None else None,
+                   "qprice": r["qprice"]}
+            (sell_list if q == "sell" else buy_list).append(rec)
+        else:
+            # اگر قبلاً صف بود و الان نیست (جمع شد)
+            dq = QHIST.get(code)
+            if dq:
+                # آخرین نمونهٔ صف در ۹۰ ثانیهٔ اخیر
+                last_q = None
+                for item in reversed(dq):
+                    if t - item[0] <= 120:
+                        last_q = item
+                        break
+                if last_q and last_q[1] > 0:
+                    absorbed = last_q[1] * last_q[2]
+                    kind = "sell_collect" if last_q[3] == "sell" else "buy_collapse"
+                    if cfg["alert_queue"] and absorbed / HAMT >= cfg["queue_min_hamt"]:
+                        if cooldown_ok((code, kind), 480):
+                            old_ago = time.time() - last_q[0]
+                            if old_ago < 120:
+                                if last_q[3] == "sell":
+                                    msg = f"صف فروش {sym} جمع شد؛ حدود {absorbed / HAMT:.2f} همت صف برداشته شد (آخرین صف: {last_q[1] / 1e6:.1f} م سهم)"
+                                else:
+                                    msg = f"صف خرید {sym} ریخت؛ حدود {absorbed / HAMT:.2f} همت صف برداشته شد (آخرین صف: {last_q[1] / 1e6:.1f} م سهم)"
+                                add_alert(kind, sym, name, code, msg,
+                                          data={"absorbed_hamt": round(absorbed / HAMT, 2), "price": last_q[2]})
+                dq.clear()
+        # پول حقیقی
+        net_h = r["net_i_hamt"]
+        if r["ct"]:
+            fh = FLOWHIST.setdefault(code, deque(maxlen=400))
+            fh.append((t, net_h))
+            delta = None
+            oldf = None
+            for item in fh:
+                if t - item[0] >= cfg["smart_window"]:
+                    oldf = item
+                else:
+                    break
+            if oldf:
+                delta = net_h - oldf[1]
+                if cfg["alert_smart"] and abs(delta) >= cfg["smart_min_hamt"]:
+                    if delta > 0 and net_h > 0:
+                        if cooldown_ok((code, "smart_in"), 900):
+                            msg = f"ورود پول حقیقی به {sym}: {delta:.2f} همت در {cfg['smart_window']} ثانیه (خالص امروز {net_h:.2f} همت)"
+                            add_alert("smart_in", sym, name, code, msg,
+                                      data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"]})
+                    elif delta < 0 and net_h < 0:
+                        if cooldown_ok((code, "smart_out"), 900):
+                            msg = f"خروج پول حقیقی از {sym}: {abs(delta):.2f} همت در {cfg['smart_window']} ثانیه (خالص امروز {net_h:.2f} همت)"
+                            add_alert("smart_out", sym, name, code, msg,
+                                      data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"]})
+            srec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
+                    "net_hamt": net_h, "delta_hamt": round(delta, 2) if delta is not None else None,
+                    "ratio": r["ratio_i"], "bi_v": r["bi_v"], "si_v": r["si_v"]}
+            smart_rows.append(srec)
+            if net_h >= 0:
+                smart_in.append(srec)
+            else:
+                smart_out.append(srec)
+            # جهش حجم
+            avg = avgs.get(code)
+            ratio = (r["vol"] / avg) if avg and avg > 0 else None
+            if ratio is not None:
+                vrec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
+                        "vol_m": round(r["vol"] / 1e6, 2), "avg_m": round(avg / 1e6, 2),
+                        "ratio": round(ratio, 2), "val_hamt": round(r["val"] / HAMT, 2)}
+                vol_rows.append(vrec)
+                if (cfg["alert_vol"] and ratio >= cfg["vol_mult"]
+                        and r["val"] / HAMT >= cfg["vol_min_hamt"]):
+                    if (de, code) not in VOL_ALERTED:
+                        VOL_ALERTED.add((de, code))
+                        msg = f"حجم {sym} به {ratio:.1f} برابر میانگین ۳۰ روزه رسید ({r['vol'] / 1e6:.1f} م سهم در برابر میانگین {avg / 1e6:.1f} م)"
+                        add_alert("volume", sym, name, code, msg,
+                                  data={"ratio": round(ratio, 2), "vol_m": round(r["vol"] / 1e6, 1),
+                                        "avg_m": round(avg / 1e6, 1), "price": r["last"]})
+        day_snap[code] = {
+            "code": code, "sym": sym, "name": name, "dEven": r["dEven"], "price": r["last"],
+            "close": r["close"], "yest": r["yest"], "d": r["d"], "dc": r["dc"],
+            "vol": r["vol"], "val": r["val"], "dEven": r["dEven"],
+            "net_i_hamt": net_h, "net_i_val": r["net_i_val"], "net_i_vol": r["net_i_vol"],
+            "ratio_i": r["ratio_i"], "ct": r["ct"], "pmin": r["pmin"], "pmax": r["pmax"],
+            "queue": q, "qvol": qv, "qprice": r["qprice"],
+            "bid_p": r["bid_p"], "bid_q": r["bid_q"], "ask_p": r["ask_p"], "ask_q": r["ask_q"],
+        }
+    # ذخیره روز
+    try:
+        with db() as con:
+            con.executemany("INSERT INTO day(code,dEven,data) VALUES(?,?,?) ON CONFLICT(code) DO UPDATE SET dEven=excluded.dEven,data=excluded.data",
+                            [(k, v["dEven"], json.dumps(v, ensure_ascii=False)) for k, v in day_snap.items()])
+    except Exception:
+        pass
+    sell_list.sort(key=lambda x: -x["qval_hamt"])
+    buy_list.sort(key=lambda x: -x["qval_hamt"])
+    smart_in.sort(key=lambda x: -x["net_hamt"])
+    smart_out.sort(key=lambda x: x["net_hamt"])
+    vol_rows.sort(key=lambda x: -x["ratio"])
+    with LOCK:
+        STATE.update({
+            "last_update": now_tehran().strftime("%H:%M:%S"),
+            "last_ts": t,
+            "market_open": market_hours(),
+            "watch_rows": len(rows),
+            "stocks": len(rows),
+            "sell_queues": sell_list[:80],
+            "buy_queues": buy_list[:80],
+            "smart_in": smart_in[:60],
+            "smart_out": smart_out[:60],
+            "smart_rows": smart_rows,
+            "volume": vol_rows[:80],
+            "day": day_snap,
+            "counts": {"stocks": len(rows), "sell_queue": len(sell_list), "buy_queue": len(buy_list),
+                       "smart_in": sum(1 for s in smart_rows if s["net_hamt"] > 0),
+                       "smart_out": sum(1 for s in smart_rows if s["net_hamt"] < 0),
+                       "vol_spike": sum(1 for v in vol_rows if v["ratio"] >= cfg_effective()["vol_mult"]),
+                       "ct": sum(1 for s in smart_rows)},
+        })
+    if blocks is not None:
+        with LOCK:
+            b = STATE.get("blocks") or []
+            b.extend(blocks)
+            STATE["blocks"] = b[-60:]
+
+
+def save_blocks(rows):
+    if not rows:
+        return []
+    new = []
+    de = day_even()
+    with db() as con:
+        for r in rows:
+            key = r.get("primary") or hashlib.sha1(
+                (str(r.get("sym")) + str(r.get("qty")) + str(r.get("price")) + str(r.get("time", ""))).encode()).hexdigest()
+            cur = con.execute("SELECT 1 FROM blocks WHERE h=?", (key,)).fetchone()
+            if cur:
+                continue
+            val = num(r.get("val_rials"))
+            if val <= 0 and num(r.get("price")) > 0:
+                val = num(r.get("qty")) * num(r.get("price"))
+            rec = {"sym": r.get("sym", ""), "name": r.get("name", ""), "qty": num(r.get("qty")),
+                   "price": num(r.get("price")), "val_hamt": round(val / HAMT, 3),
+                   "time": datetime.now(TZ_TEHRAN).strftime("%H:%M:%S"), "ts": time.time()}
+            con.execute("INSERT INTO blocks(h,ts,day,data) VALUES(?,?,?,?)",
+                        (key, time.time(), de, json.dumps({"primary": key, "raw": r.get("raw")}, ensure_ascii=False)))
+            new.append(rec)
+    return new
+
+
+def refresh_blocks():
+    ok, msg, rows = fetch_blocks()
+    with LOCK:
+        STATE["block_status"] = {"ok": ok, "msg": msg, "ts": now_tehran().strftime("%H:%M:%S")}
+        if ok:
+            existing = {b["sym"] + str(b["qty"]) + str(b["price"]) for b in STATE.get("blocks") or []}
+            add = [r for r in rows if (r["sym"] + str(r["qty"]) + str(r["price"])) not in existing]
+            if add:
+                STATE["blocks"] = ((STATE.get("blocks") or []) + add)[-60:]
+    if ok and rows and CFG.get("alert_block", True):
+        # هشدار برای ردیف‌های جدید دفعهٔ بعد از طریق save
+        pass
+
+
+def block_loop():
+    """بررسی معاملات بلوکی در نخست جداگانه تا سرعت رادار زنده کم نشود."""
+    time.sleep(8)
+    while True:
+        try:
+            if DEMO:
+                time.sleep(30)
+                continue
+            b_ok, b_msg, b_rows = fetch_blocks(timeout=6)
+            with LOCK:
+                STATE["block_status"] = {"ok": b_ok, "msg": b_msg, "ts": now_tehran().strftime("%H:%M:%S")}
+            if b_ok and b_rows:
+                new_b = save_blocks(b_rows)
+                if new_b:
+                    for nb in new_b:
+                        if CFG.get("alert_block", True) and cooldown_ok(("block", nb["sym"]), 300):
+                            add_alert("block", nb["sym"], nb["name"], "",
+                                      f"معامله بلوکی {nb['sym']}: {nb['qty'] / 1e6:.2f} م سهم به ارزش {nb['val_hamt']:.2f} همت",
+                                      data=nb)
+                    with db() as con:
+                        rws = con.execute("SELECT data FROM blocks ORDER BY ts DESC LIMIT 60").fetchall()
+                    parsed = []
+                    for (dj,) in rws:
+                        try:
+                            dd = json.loads(dj)
+                            raw = dd.get("raw") or {}
+                            if raw:
+                                val = num(raw.get("val_rials")) or num(raw.get("qty")) * num(raw.get("price"))
+                                parsed.append({"sym": raw.get("sym", ""), "name": raw.get("name", ""),
+                                               "qty": num(raw.get("qty")), "price": num(raw.get("price")),
+                                               "val_hamt": round(val / HAMT, 3),
+                                               "time": "", "ts": 0})
+                        except Exception:
+                            pass
+                    if parsed:
+                        with LOCK:
+                            STATE["blocks"] = parsed
+                            STATE["block_status"]["msg"] = "ok"
+            time.sleep(45 if market_hours() else 120)
+        except Exception as e:
+            with LOCK:
+                STATE["block_status"] = {"ok": False, "msg": f"خطا: {type(e).__name__}",
+                                         "ts": now_tehran().strftime("%H:%M:%S")}
+            time.sleep(60)
+
+
+def monitor_loop():
+    while True:
+        try:
+            if not SETTINGS_LOADED[0]:
+                load_cfg()
+            de = day_even()
+            market = market_hours()
+            if DEMO:
+                items, ct = demo_tick()
+                rows = parse_watch(items, ct)
+                process_snapshot(rows, ct)
+                with DEMO_LOCK:
+                    bl = list(DEMO_STATE["blocks"][-6:])
+                with LOCK:
+                    STATE["block_status"] = {"ok": True, "msg": "داده آزمایشی", "ts": now_tehran().strftime("%H:%M:%S")}
+                    STATE["blocks"] = bl
+                with LOCK:
+                    STATE["phase"] = "live"
+                time.sleep(1.3)
+                continue
+            items = fetch_watch()
+            try:
+                ct = fetch_ct_all()
+            except Exception as e:
+                ct = {}
+                with LOCK:
+                    STATE["status"] = f"دیده‌بان رسید ولی حقیقی/حقوقی خطا داد ({type(e).__name__})"
+            rows = parse_watch(items, ct)
+            process_snapshot(rows, ct)
+            with LOCK:
+                STATE["status"] = "داده زنده TSETMC" if rows else "دیده‌بان خالی بود"
+                STATE["phase"] = "live"
+            # پیش‌بارگذاری تاریخچه در روز جدید یا اگر انجام نشده
+            maybe_start_prefetch()
+            interval = max(2.0, min(15.0, float(cfg_effective().get("poll_interval", 3))))
+            time.sleep(interval if market else 25)
+        except Exception as e:
+            with LOCK:
+                STATE["status"] = f"خطای اتصال به TSETMC: {type(e).__name__}"
+            if DEMO:
+                time.sleep(1)
+            else:
+                time.sleep(3)
+
+
+# ---------------------------------------------------------------- history queries / analysis
+def load_hist_all():
+    out = {}
+    names = {}
+    try:
+        with db() as con:
+            for code, sym, name, rows in con.execute("SELECT code,sym,name,rows FROM hist"):
+                try:
+                    out[code] = json.loads(rows)
+                except Exception:
+                    out[code] = []
+                names[code] = (sym, name)
+    except Exception:
+        pass
+    return out, names
+
+
+def load_ct_all():
+    out = {}
+    names = {}
+    try:
+        with db() as con:
+            for code, sym, name, rows in con.execute("SELECT code,sym,name,rows FROM cthist"):
+                try:
+                    out[code] = json.loads(rows)
+                except Exception:
+                    out[code] = []
+                names[code] = (sym, name)
+    except Exception:
+        pass
+    return out, names
+
+
+def get_avg30():
+    """میانگین حجم ۳۰ روز اخیر هر نماد (بدون روز جاری) از کش."""
+    de = day_even()
+    if AVG_CACHE["day"] == str(de) and AVG_CACHE["avg"]:
+        return AVG_CACHE["avg"]
+    hist, _ = load_hist_all()
+    avgs = {}
+    for code, rows in hist.items():
+        rws = rows
+        day = None
+        with LOCK:
+            day = (STATE.get("day") or {}).get(code)
+        today_even = day.get("dEven") if day else None
+        use = [r for r in rws if (not today_even or r[0] < today_even)]
+        use = use[-30:]
+        use = [r[2] for r in use if num(r[2]) > 0]
+        if len(use) >= 5:
+            avgs[code] = sum(use) / len(use)
+    AVG_CACHE["avg"] = avgs
+    AVG_CACHE["day"] = str(de)
+    return avgs
+
+
+def merged_series():
+    """تاریخچه + اسنپ‌شات روز جاری؛ خروجی: hist dict، cthist dict، names dict."""
+    hist, names = load_hist_all()
+    cth, cnames = load_ct_all()
+    names.update(cnames)
+    with LOCK:
+        day = dict(STATE.get("day") or {})
+    for code, d in day.items():
+        if not isinstance(d, dict):
+            continue
+        de = int(d.get("dEven") or 0)
+        if de <= 0:
+            continue
+        names[code] = (d.get("sym", ""), d.get("name", ""))
+        rows = hist.setdefault(code, [])
+        price = num(d.get("price"))
+        vol = num(d.get("vol"))
+        val = num(d.get("val"))
+        if price > 0 and (not rows or rows[-1][0] < de):
+            rows.append([de, price, vol, val])
+        elif rows and rows[-1][0] == de and vol > 0:
+            rows[-1] = [de, price or rows[-1][1], max(vol, num(rows[-1][2])), max(val, num(rows[-1][3]))]
+        if d.get("ct") and d.get("net_i_val") is not None:
+            crows = cth.setdefault(code, [])
+            net_val = num(d.get("net_i_val"))
+            if not crows or crows[-1][0] < de:
+                crows.append([de, net_val, num(d.get("net_i_vol"))])
+            elif crows[-1][0] == de:
+                crows[-1] = [de, net_val, num(d.get("net_i_vol"))]
+    return hist, cth, names
+
+
+def tops_for(n):
+    hist, cth, names = merged_series()
+    out = {"volume": [], "inflow": [], "outflow": [], "gainers": [], "losers": []}
+    for code, rows in hist.items():
+        try:
+            if not rows:
+                continue
+            rows = rows[-520:]
+            if len(rows) < n:
+                continue
+            last = rows[-1]
+            sum_vol = sum(num(r[2]) for r in rows[-n:])
+            sum_val = sum(num(r[3]) for r in rows[-n:])
+            ret = None
+            if len(rows) > n and num(rows[-1 - n][1]) > 0:
+                ret = (num(last[1]) / num(rows[-1 - n][1]) - 1) * 100
+                if abs(ret) > 5000:
+                    ret = None
+            sym, name = names.get(code, (code, code))
+            if code not in hist:
+                continue
+            out["volume"].append({"code": code, "sym": sym, "name": name,
+                                  "vol_m": round(sum_vol / 1e6, 1), "val_hamt": round(sum_val / HAMT, 2),
+                                  "ret": round(ret, 2) if ret is not None else None,
+                                  "price": num(last[1])})
+            if ret is not None:
+                rec = {"code": code, "sym": sym, "name": name, "ret": round(ret, 2), "price": num(last[1]),
+                       "vol_m": round(sum_vol / 1e6, 1)}
+                if ret >= 0:
+                    out["gainers"].append(rec)
+                else:
+                    out["losers"].append(rec)
+            crows = cth.get(code) or []
+            if len(crows) >= n:
+                net = sum(num(r[1]) for r in crows[-n:]) / HAMT
+                rec = {"code": code, "sym": sym, "name": name, "net_hamt": round(net, 2),
+                       "price": num(last[1]), "ret": round(ret, 2) if ret is not None else None}
+                if net >= 0:
+                    out["inflow"].append(rec)
+                else:
+                    out["outflow"].append(rec)
+        except Exception:
+            continue
+    for k in out:
+        if k in ("outflow", "losers"):
+            out[k].sort(key=lambda x: x.get("net_hamt", x.get("ret", 0)))
+        elif k == "gainers":
+            out[k].sort(key=lambda x: -x["ret"])
+        elif k == "inflow":
+            out[k].sort(key=lambda x: -x["net_hamt"])
+        elif k == "volume":
+            out[k].sort(key=lambda x: -x["vol_m"])
+    for k in out:
+        out[k] = out[k][:30]
+    return out
+
+
+# ---------------------------------------------------------------- indicators
+def ema_series(vals, n):
+    if not vals:
+        return []
+    k = 2.0 / (n + 1)
+    out = [float(vals[0])]
+    for v in vals[1:]:
+        out.append(float(v) * k + out[-1] * (1 - k))
+    return out
+
+
+def rsi_calc(closes, n=14):
+    if len(closes) < n + 2:
+        return None
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        ch = closes[i] - closes[i - 1]
+        gains.append(max(ch, 0.0)); losses.append(max(-ch, 0.0))
+    ag = sum(gains[:n]) / n
+    al = sum(losses[:n]) / n
+    for i in range(n, len(gains)):
+        ag = (ag * (n - 1) + gains[i]) / n
+        al = (al * (n - 1) + losses[i]) / n
+    if al == 0:
+        return 100.0 if ag > 0 else 50.0
+    rs = ag / al
+    return 100.0 - 100.0 / (1.0 + rs)
+
+
+def macd_calc(closes):
+    if len(closes) < 35:
+        return None
+    e12 = ema_series(closes, 12)
+    e26 = ema_series(closes, 26)
+    line = [a - b for a, b in zip(e12, e26)]
+    sig = ema_series(line, 9)
+    hist = [l - s for l, s in zip(line, sig)]
+    cross = None
+    if len(hist) >= 2:
+        if hist[-2] <= 0 < hist[-1]:
+            cross = "up"
+        elif hist[-2] >= 0 > hist[-1]:
+            cross = "down"
+    return {"macd": line[-1], "signal": sig[-1], "hist": hist[-1], "prev_hist": hist[-2],
+            "cross": cross, "turn_up": hist[-1] > hist[-2], "turn_down": hist[-1] < hist[-2]}
+
+
+def zone_of(rsi, macd):
+    if rsi is None:
+        return "—"
+    if rsi <= 30:
+        return "اشباع فروش"
+    if rsi < 45:
+        return "کم‌فشار"
+    if rsi < 55:
+        return "خنثی"
+    if rsi < 70:
+        return "صعودی"
+    return "اشباع خرید"
+
+
+def ind_record(closes, price):
+    r = rsi_calc(closes, 14)
+    m = macd_calc(closes)
+    zone = zone_of(r, m)
+    return {"rsi": round(r, 1) if r is not None else None, "zone": zone,
+            "macd": round(m["macd"], 2) if m else None,
+            "signal": round(m["signal"], 2) if m else None,
+            "hist": round(m["hist"], 2) if m else None,
+            "cross": m["cross"] if m else None,
+            "turn_up": bool(m["turn_up"]) if m else False,
+            "turn_down": bool(m["turn_down"]) if m else False,
+            "price": price}
+
+
+def weekly_closes(rows):
+    out = []
+    last_key = None
+    for r in rows:
+        try:
+            dt = datetime.strptime(str(int(r[0])), "%Y%m%d").date()
+            key = dt.isocalendar()[:2]
+            c = num(r[1])
+            if c <= 0:
+                continue
+            if key != last_key:
+                out.append(c); last_key = key
+            else:
+                out[-1] = c
+        except Exception:
+            continue
+    return out
+
+
+def indicators_all():
+    hist, cth, names = merged_series()
+    daily, weekly = [], []
+    for code, rows in hist.items():
+        if not rows or len(rows) < 20:
+            continue
+        closes = [num(r[1]) for r in rows if num(r[1]) > 0]
+        if len(closes) < 20:
+            continue
+        sym, name = names.get(code, (code, code))
+        price = closes[-1]
+        rec = ind_record(closes, price)
+        rec.update(code=code, sym=sym, name=name)
+        daily.append(rec)
+        wc = weekly_closes(rows)
+        if len(wc) >= 15:
+            wrec = ind_record(wc, price)
+            wrec.update(code=code, sym=sym, name=name)
+            weekly.append(wrec)
+    daily.sort(key=lambda x: (x["rsi"] is None, x["rsi"] if x["rsi"] is not None else 999))
+    weekly.sort(key=lambda x: (x["rsi"] is None, x["rsi"] if x["rsi"] is not None else 999))
+    return {"daily": daily, "weekly": weekly, "updated": now_tehran().strftime("%H:%M:%S"),
+            "hist_count": len(hist), "prep": prep_public()}
+
+
+def symbol_detail(code):
+    hist, cth, names = merged_series()
+    rows = hist.get(code) or []
+    crows = cth.get(code) or []
+    if not rows and code not in names:
+        return None
+    with LOCK:
+        d = (STATE.get("day") or {}).get(code) or {}
+        srow = None
+        for s in (STATE.get("smart_rows") or []):
+            if s.get("code") == code:
+                srow = s; break
+    sym, name = names.get(code, (d.get("sym", ""), d.get("name", "")))
+    closes = [num(r[1]) for r in rows if num(r[1]) > 0]
+    price = num(d.get("price")) or (closes[-1] if closes else 0)
+    ind_d = ind_record(closes, price) if len(closes) >= 20 else None
+    wc = weekly_closes(rows)
+    ind_w = ind_record(wc, price) if len(wc) >= 15 else None
+    def ret(days):
+        if len(rows) > days and num(rows[-1 - days][1]) > 0:
+            return round((num(rows[-1][1]) / num(rows[-1 - days][1]) - 1) * 100, 2)
+        return None
+    net_today = None
+    with LOCK:
+        dd = (STATE.get("day") or {}).get(code)
+        if dd and dd.get("ct"):
+            net_today = dd.get("net_i_hamt")
+    ct_by_day = {int(r[0]): num(r[1]) for r in crows}
+    last_rows = []
+    for r in rows[-12:]:
+        last_rows.append({"d": int(r[0]), "close": num(r[1]), "vol_m": round(num(r[2]) / 1e6, 2),
+                          "val_hamt": round(num(r[3]) / HAMT, 2),
+                          "net_hamt": round(ct_by_day.get(int(r[0]), 0) / HAMT, 2) if int(r[0]) in ct_by_day else None})
+    last_rows.reverse()
+    return {"code": code, "sym": sym, "name": name, "price": price,
+            "d": d.get("d"), "vol_m": round(num(d.get("vol")) / 1e6, 2) if d else None,
+            "val_hamt": round(num(d.get("val")) / HAMT, 2) if d else None,
+            "net_today_hamt": net_today, "ratio_i": d.get("ratio_i"),
+            "queue": d.get("queue"), "qvol_m": round(num(d.get("qvol")) / 1e6, 2) if d and d.get("qvol") else None,
+            "ind_daily": ind_d, "ind_weekly": ind_w,
+            "returns": {"1w": ret(5), "2w": ret(10), "1m": ret(21), "3m": ret(63), "6m": ret(126), "1y": ret(252)},
+            "history": last_rows, "hist_days": len(rows), "ct_days": len(crows)}
+
+
+# ---------------------------------------------------------------- async helpers for API
+def prep_public():
+    with LOCK:
+        p = dict(PREP)
+    p.pop("started", None); p.pop("finished", None)
+    return p
+
+
+def alerts_from_db(limit=200):
+    out = []
+    try:
+        with db() as con:
+            rows = con.execute("SELECT id,ts,day,kind,sym,name,code,msg,data FROM alerts ORDER BY id DESC LIMIT ?",
+                               (max(1, min(500, limit)),)).fetchall()
+        for aid, ts, de, kind, sym, name, code, msg, data in rows:
+            try:
+                dd = json.loads(data) if data else {}
+            except Exception:
+                dd = {}
+            out.append({"id": aid, "ts": ts,
+                        "time": datetime.fromtimestamp(ts, TZ_TEHRAN).strftime("%H:%M:%S"),
+                        "day": de, "kind": kind, "sym": sym, "name": name, "code": code,
+                        "msg": msg, "data": dd})
+    except Exception:
+        pass
+    return out
+
+
+def live_payload(since=0):
+    with LOCK:
+        st = {k: STATE.get(k) for k in ("status", "last_update", "market_open", "stocks", "counts",
+                                        "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
+                                        "blocks", "block_status")}
+        st["alerts_recent"] = [a for a in STATE.get("alerts_recent", []) if a["id"] > since][:30] if since else STATE.get("alerts_recent", [])[:50]
+        st["max_alert_id"] = STATE.get("max_alert_id", 0)
+        st["day_ready"] = len(STATE.get("day") or {})
+    st["now"] = now_tehran().strftime("%H:%M:%S")
+    st["today"] = day_str()
+    st["demo"] = DEMO
+    st["prep"] = prep_public()
+    st["cfg"] = cfg_effective()
+    st["band"] = "باز" if st["market_open"] else "بسته"
+    return st
+
+
+def run_diag():
+    res = []
+    tests = [
+        ("دیده‌بان بازار (GetMarketWatch + صف)", lambda: (lambda items: (len(items), f"{len(parse_watch(items))} سهم"))(fetch_watch())),
+        ("حقیقی/حقوقی همه (GetClientTypeAll)", lambda: (lambda d: (len(d), "ok"))(fetch_ct_all())),
+        ("تاریخچه روزانه (GetClosingPriceDailyList)", lambda: (lambda j: (len(j.get('closingPriceDaily') or []), "ok"))(get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/17914401175772326/5", timeout=15, retries=0))),
+        ("تاریخچه حقیقی/حقوقی (GetClientTypeHistory)", lambda: (lambda j: (len(j.get('clientType') or []), "ok"))(get_json(f"{CDN}/ClientType/GetClientTypeHistory/17914401175772326", timeout=15, retries=0))),
+    ]
+    for name, fn in tests:
+        t0 = time.time()
+        try:
+            n, det = fn()
+            res.append({"name": name, "ok": True, "detail": f"{det} ({n})", "ms": int((time.time() - t0) * 1000)})
+        except Exception as e:
+            res.append({"name": name, "ok": False, "detail": type(e).__name__, "ms": int((time.time() - t0) * 1000)})
+    ok, msg, rows = fetch_blocks()
+    res.append({"name": "معاملات بلوکی", "ok": bool(ok), "detail": (f"{len(rows)} ردیف" if ok else msg), "ms": 0})
+    txt = "\n".join(f"{'OK' if r['ok'] else 'FAIL'}\t{r['name']}\t{r['detail']}\t{r['ms']}ms" for r in res)
+    try:
+        DIAG_PATH.write_text(txt, encoding="utf-8")
+    except Exception:
+        pass
+    return {"ts": now_tehran().strftime("%Y-%m-%d %H:%M:%S"), "tests": res, "file": str(DIAG_PATH)}
+
+
+# ---------------------------------------------------------------- HTTP server
+class Handler(BaseHTTPRequestHandler):
+    server_version = "BourseRadar/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        try:
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False, default=str))
+
+    def do_GET(self):
+        try:
+            u = urlparse(self.path)
+            path = u.path
+            qs = parse_qs(u.query)
+            if path in ("/", "/index.html"):
+                html = INDEX_HTML.read_text(encoding="utf-8") if INDEX_HTML.exists() else "<h1>index.html missing</h1>"
+                self._send(200, html, "text/html; charset=utf-8")
+            elif path == "/font":
+                if FONT_PATH.exists():
+                    self._send(200, FONT_PATH.read_bytes(), "font/ttf")
+                else:
+                    self._send(404, "no font", "text/plain")
+            elif path == "/favicon.ico":
+                self._send(204, b"", "image/x-icon")
+            elif path == "/api/live":
+                since = int(num((qs.get("since") or ["0"])[0]))
+                self._json(live_payload(since))
+            elif path == "/api/tops":
+                n = int(num((qs.get("n") or ["5"])[0]))
+                n = max(1, min(260, n))
+                self._json({"n": n, "lists": tops_for(n), "updated": now_tehran().strftime("%H:%M:%S"),
+                            "prep": prep_public(), "day_ready": live_payload(0).get("day_ready", 0)})
+            elif path == "/api/indicators":
+                self._json(indicators_all())
+            elif path == "/api/alerts":
+                limit = int(num((qs.get("limit") or ["200"])[0]))
+                self._json({"alerts": alerts_from_db(limit)})
+            elif path.startswith("/api/symbol/"):
+                code = path.rsplit("/", 1)[-1]
+                det = symbol_detail(code)
+                if det:
+                    self._json(det)
+                else:
+                    self._json({"error": "نماد پیدا نشد یا تاریخچه‌اش آماده نیست"}, 404)
+            elif path == "/api/diag":
+                self._json(run_diag())
+            else:
+                self._json({"error": "not found"}, 404)
+        except Exception as e:
+            self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+    def do_POST(self):
+        try:
+            u = urlparse(self.path)
+            ln = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(ln) if ln else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                body = {}
+            if u.path == "/api/settings":
+                cfg = save_cfg(body if isinstance(body, dict) else {})
+                AVG_CACHE["day"] = ""
+                self._json({"ok": True, "cfg": cfg_effective()})
+            elif u.path == "/api/prefetch":
+                if not DEMO:
+                    maybe_start_prefetch(force=True)
+                self._json({"ok": True, "prep": prep_public()})
+            else:
+                self._json({"error": "not found"}, 404)
+        except Exception as e:
+            self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+
+def main():
+    global DEMO, DB_PATH
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8552)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--demo", action="store_true", help="فقط برای آزمایش با داده ساختگی")
+    ap.add_argument("--no-prefetch", action="store_true")
+    args = ap.parse_args()
+    DEMO = bool(args.demo)
+    if DEMO:
+        DB_PATH = DATA / "demo.db"
+        try:
+            if DB_PATH.exists():
+                DB_PATH.unlink()
+            for suf in ("-wal", "-shm"):
+                p = Path(str(DB_PATH) + suf)
+                if p.exists():
+                    p.unlink()
+        except Exception:
+            pass
+    init_db()
+    load_cfg()
+    load_universe()
+    if DEMO:
+        demo_init()
+    else:
+        maybe_start_prefetch(force=False)
+    threading.Thread(target=monitor_loop, daemon=True).start()
+    threading.Thread(target=block_loop, daemon=True).start()
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv.daemon_threads = True
+    print(f"Bourse Radar on http://{args.host}:{args.port}" + ("  [DEMO]" if DEMO else ""), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
