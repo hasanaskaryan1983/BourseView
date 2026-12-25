@@ -641,13 +641,13 @@ class ChartView:
                                         self._kv("حجم", self.dec(lc["v"] / 1e6, 1) + " م سهم")])])))
 
         # ---- timeframe / range / adjust rows ----
-        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=
+        out.append(ft.Row(spacing=5, rtl=True, scroll=ft.ScrollMode.AUTO, controls=
             [ft.Text("تایم‌فریم:", size=10, color=self.TXT2)] +
             [self.pill(lab, tf == k, self.ACC, lambda e, k=k: set_tf(k)) for k, lab in _TF]))
-        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=
+        out.append(ft.Row(spacing=5, rtl=True, scroll=ft.ScrollMode.AUTO, controls=
             [ft.Text("بازه:", size=10, color=self.TXT2)] +
             [self.pill(lab, rng == k, self.BLUE, lambda e, k=k: set_rng(k)) for k, lab in _RNG]))
-        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=
+        out.append(ft.Row(spacing=5, rtl=True, scroll=ft.ScrollMode.AUTO, controls=
             [ft.Text("تعدیل:", size=10, color=self.TXT2)] +
             [self.pill(lab, adjust == k, self.GOLD, lambda e, k=k: set_adj(k)) for k, lab in _ADJ] +
             [self.pill("اندیکاتورها " + ("▴" if ch.get("show_ind") else "▾"),
@@ -702,10 +702,11 @@ class ChartView:
         # ---- canvas (اندازه بر اساس عرض صفحه؛ در تمام‌صفحه بزرگ‌تر) ----
         try:
             pw = int(getattr(self.page, "width", 0) or 380)
+            ph = int(getattr(self.page, "height", 0) or 800)
         except Exception:
-            pw = 380
-        W = max(280, min(980, pw - (24 if full else 60)))
-        H = 330 if full else 225
+            pw, ph = 380, 800
+        W = max(300, min(1600, pw - (14 if full else 46)))
+        H = (max(380, min(900, ph - 320)) if full else max(260, min(400, int(ph * 0.33))))
         pre = {}
         for _ind in ch.get("inds", []):
             try:
@@ -725,7 +726,7 @@ class ChartView:
                                 content=ft.Column(spacing=2, horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                                                   controls=[main_chart])))
         if full:
-            out.append(ft.Text("برای نمای عریض‌تر، گوشی را افقی بگیر و دکمهٔ «تازه‌سازی» را بزن.",
+            out.append(ft.Text("برای نمای عریض‌تر، گوشی را افقی بگیر؛ نمودار خودش با عرض صفحه بزرگ می‌شود.",
                                size=8, color=self.DIM))
 
         # ---- legend ----

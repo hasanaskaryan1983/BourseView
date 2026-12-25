@@ -54,7 +54,7 @@ def _get(url, timeout=25, retries=2, backoff=0.8):
     raise last
 def fetch_clienttype(timeout=25):
     d = _get(CDN + "/ClientType/GetClientTypeAll", timeout)
-    items = d.get("clientTypeAllDto") or d.get("clientTypeAll") or []
+    items = d.get("clientTypeAllDto") or d.get("clientType") or d.get("clientTypeAll") or []
     out = []
     for it in items:
         out.append(dict(code=str(it.get("insCode") or ""),
@@ -121,6 +121,49 @@ def fetch_market(timeout=25):
                 diag.append(f"clienttype {len(ct)}")
             except Exception as e:
                 diag.append(f"clienttype ERR {type(e).__name__}")
+            tot_val = sum((r.get("value_b") or 0) for r in rows)
+            if tot_val < 50:
+                # بازار بسته/تعطیل: CDN حجم و ارزش روز را صفر می‌دهد؛
+                # از MarketWatchPlus (old) آخرین روز معاملاتی را بیاور و روی ردیف‌ها بگذار.
+                diag.append(f"tot_val {tot_val:.1f} -> old merge")
+                try:
+                    with httpx.Client(headers=HDR, timeout=18, follow_redirects=True, verify=False) as oc:
+                        for ou in OLD_EPS:
+                            try:
+                                orr = oc.get(ou)
+                                if orr.status_code != 200 or not orr.text.strip():
+                                    continue
+                                old_rows = _rows(orr.text)
+                                diag.append(f"old merge rows {len(old_rows)}")
+                                if len(old_rows) < 50:
+                                    continue
+                                byo = {x["sym"]: x for x in old_rows}
+                                merged = 0
+                                for r in rows:
+                                    o = byo.get(r["sym"])
+                                    if not o or (o.get("price") or 0) <= 0:
+                                        continue
+                                    if not ((o.get("value_b") or 0) > 0 or (o.get("vol") or 0) > 0 or (o.get("d") or 0) != 0):
+                                        continue
+                                    r.update(price=o["price"], last=o.get("last") or o["price"],
+                                             d=o.get("d") or 0, last_d=o.get("last_d", o.get("d") or 0),
+                                             vol=o.get("vol") or 0, value_b=o.get("value_b") or 0,
+                                             trades=o.get("trades") or r.get("trades") or 0, q=o.get("q"),
+                                             eps=o.get("eps") or r.get("eps") or 0,
+                                             base_vol=o.get("base_vol") or r.get("base_vol") or 0,
+                                             open=o.get("open") or r.get("open") or 0,
+                                             high=o.get("high") or r.get("high") or 0,
+                                             low=o.get("low") or r.get("low") or 0)
+                                    if not r.get("nav"):
+                                        r["nav"] = o.get("nav") or 0
+                                    merged += 1
+                                diag.append(f"old merged {merged}")
+                                if merged:
+                                    break
+                            except Exception as e:
+                                diag.append(f"old merge ERR {type(e).__name__}")
+                except Exception as e:
+                    diag.append(f"old merge outer ERR {type(e).__name__}")
             DIAG.write_text("\n".join(diag), encoding="utf-8")
             return _finalize(rows)
         diag.append(f"cdn rows {len(rows)} (<50)")

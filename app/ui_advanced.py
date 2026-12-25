@@ -18,11 +18,12 @@ PURPLE = "#B388FF"
 PORT_COLORS = [("#FFC24B", "GOLD"), ("#4FA3FF", "BLUE"), ("#19C97E", "GREEN"),
                ("#F7931A", "ORANGE"), ("#B388FF", "PURPLE"), ("#F6465D", "RED")]
 F_FIELDS = [("chg", "بازدهی روز٪"), ("r1w", "بازدهی هفته٪"), ("power", "قدرت خریدار"),
-            ("ratio", "نسبت حجم"), ("flow", "پول حقیقی"), ("pe", "P/E"), ("eps", "EPS"),
-            ("price", "قیمت"), ("val", "ارزش معاملات"), ("ind", "صنعت")]
+            ("ratio", "نسبت حجم"), ("flow", "پول حقیقی (م.ت)"), ("pe", "P/E"), ("eps", "EPS"),
+            ("price", "قیمت"), ("val", "ارزش معاملات (همت)"), ("ind", "صنعت")]
 F_OPS = [(">=", "≥"), ("<=", "≤"), (">", ">"), ("<", "<"), ("=", "=")]
-MAP_LAYERS = [("chg", "بازدهی روز"), ("power", "قدرت خریدار"), ("flow", "پول حقیقی"),
-              ("ratio", "نسبت حجم"), ("pressure", "فشار عرضه/تقاضا"), ("week", "بازدهی هفته")]
+MAP_LAYERS = [("chg", "بازدهی روز"), ("value", "ارزش معاملات"), ("vol", "حجم معاملات"),
+              ("power", "قدرت خریدار"), ("flow", "پول حقیقی"), ("ratio", "نسبت حجم"),
+              ("pressure", "فشار عرضه/تقاضا"), ("week", "بازدهی هفته")]
 
 
 class Advanced:
@@ -33,8 +34,8 @@ class Advanced:
         S.setdefault("gold", None); S.setdefault("gold_busy", False); S.setdefault("gold_err", None)
         S.setdefault("gold_form", dict(asset="geram18", side="buy", qty="", price=""))
         S.setdefault("gold_scn", dict(usd="0", ons="0", res=None))
-        S.setdefault("gold_fund_mode", "1d")
-        S.setdefault("map_on", False); S.setdefault("map_layer", "chg")
+        S.setdefault("gold_fund_mode", "value")
+        S.setdefault("map_on", False); S.setdefault("map_layer", "value")
         S.setdefault("fconds", []); S.setdefault("fcomb", "and")
         S.setdefault("ff", "chg"); S.setdefault("fo", ">="); S.setdefault("fv", ""); S.setdefault("f_ind", None)
         S.setdefault("opt", None); S.setdefault("opt_busy", False); S.setdefault("opt_err", None)
@@ -151,28 +152,46 @@ class Advanced:
                       lambda e: (S.update(map_on=not S.get("map_on")), self.render()),
                       "نمای حبابی/نقشه‌ای بازار با لایه‌های تحلیلی")])
 
+    def _has_ct(self, s):
+        return bool(s.get("bi_v") or s.get("si_v") or s.get("bi_c") or s.get("si_c") or s.get("bn_v") or s.get("sn_v"))
+
     def _layer_val(self, s, layer):
         if layer == "chg":
-            return self.chg(s, "1d") or 0
+            return s.get("d") or 0
         if layer == "week":
-            v = self.real_ret(s["sym"], "1w")
-            return v if v is not None else (self.chg(s, "1w") or 0)
+            return self.real_ret(s["sym"], "1w")
+        if layer == "value":
+            return s.get("value_b") or 0
+        if layer == "vol":
+            return s.get("vol") or 0
         if layer == "power":
-            return s.get("power") or 0
+            if not self._has_ct(s):
+                return None
+            return s.get("power") if (s.get("power") or 0) > 0 else None
         if layer == "flow":
-            return s.get("flow") or 0
+            if not (s.get("bi_v") or s.get("si_v")):
+                return None
+            return (s.get("flow") or 0) / 1000.0  # میلیارد تومان
         if layer == "ratio":
-            return self.ratio(s)
+            return self.ratio(s) if (s.get("avg") or 0) else None
         if layer == "pressure":
+            if not (s.get("bi_v") or s.get("si_v")):
+                return None
             return AN.order_pressure(s.get("bi_v") or 0, s.get("si_v") or 0)
-        return 0
+        return None
 
     def _layer_fmt(self, s, layer):
         v = self._layer_val(s, layer)
+        if v is None:
+            return ""
         if layer in ("chg", "week"):
             return ("+" if v >= 0 else "") + self.dec(v, 2) + "٪"
+        if layer == "value":
+            return self.dec(v / 10.0, 1) + " همت"
+        if layer == "vol":
+            return self.dec(v, 1) + " م سهم"
         if layer == "power":
-            return self.dec(v, 2)
+            return self.dec(v, 2) + "×"
         if layer == "flow":
             return ("+" if v >= 0 else "") + self.dec(v, 1) + " م.ت"
         if layer == "ratio":
@@ -182,53 +201,61 @@ class Advanced:
         return ""
 
     def _layer_color(self, s, layer):
-        v = self._layer_val(s, layer)
+        v = self._layer_val(s, layer) or 0
         if layer in ("chg", "week"):
             return self.GREEN if v >= 0 else self.RED
         if layer == "power":
             return self.GREEN if v >= 1.3 else (self.RED if v < 0.9 else self.BLUE)
         if layer == "flow":
             return self.GREEN if v >= 0 else self.RED
-        if layer == "ratio":
-            return self.ORANGE if v >= 3 else (self.BLUE if v >= 1.5 else self.TXT2)
         if layer == "pressure":
-            return self.GREEN if v > 0.1 else (self.RED if v < -0.1 else self.TXT2)
+            return self.GREEN if v > 0.1 else (self.RED if v < -0.1 else self.BLUE)
+        if layer == "value":
+            return self.GOLD
+        if layer == "vol":
+            return self.BLUE
+        if layer == "ratio":
+            return self.ORANGE
         return self.BLUE
 
     def _layer_candidates(self, layer, stocks):
         out = []
         for s in stocks:
             v = self._layer_val(s, layer)
-            if layer in ("power", "flow") and not (s.get("bi_c") or s.get("si_c") or s.get("flow")):
-                continue
-            if layer == "ratio" and not (s.get("avg") or 0):
-                continue
-            if layer == "week" and self.real_ret(s["sym"], "1w") is None:
+            if v is None:
                 continue
             out.append((s, v))
         return out
 
     def map_view(self):
         S = self.S
-        layer = S.get("map_layer") or "chg"
+        layer = S.get("map_layer") or "value"
         out = [ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
             self.pill(lab, layer == k, self.BLUE, lambda e, k=k: (S.update(map_layer=k), self.render()))
             for k, lab in MAP_LAYERS])]
         stocks = [s for s in S["stocks"] if s.get("price") and self.is_main(s)]
         cands = self._layer_candidates(layer, stocks)
-        if layer in ("power", "flow", "pressure"):
+        if layer in ("chg", "week", "power", "flow", "pressure"):
             cands.sort(key=lambda t: abs(t[1]), reverse=True)
         else:
             cands.sort(key=lambda t: t[1], reverse=True)
         top = cands[:42]
         if not stocks:
-            out.append(ft.Text("داده‌ای برای نقشه نیست. ابتدا دادهٔ بازار را به‌روز کن.", size=11, color=self.TXT2))
+            out.append(ft.Container(padding=14, border_radius=14, bgcolor=self.SURF, border=ft.Border.all(1, self.LINE),
+                                    content=ft.Text("داده‌ای برای نقشه نیست. ابتدا دادهٔ بازار را به‌روز کن.", size=11, color=self.TXT2)))
             return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
+        if top and all(abs(v) < 1e-9 for _s, v in top):
+            top = []
         if not top:
-            msg = ("دادهٔ حقیقی/حقوقی هنوز نرسیده؛ چند لحظه بعد دوباره نگاه کن." if layer in ("power", "flow", "pressure")
-                   else "برای این لایه تاریخچهٔ کافی موجود نیست.")
-            out.append(ft.Container(padding=14, border_radius=14, bgcolor=self.SURF,
-                                    border=ft.Border.all(1, self.LINE),
+            if layer in ("power", "flow", "pressure"):
+                msg = "دادهٔ حقیقی/حقوقی برای این لایه هنوز نرسیده است. چند لحظه بعد دوباره نگاه کن یا یکی از لایه‌های «ارزش معاملات» یا «بازدهی روز» را ببین."
+            elif layer in ("chg", "week"):
+                msg = "تغییر قیمت در این لحظه صفر است (بازار بسته یا تعطیل). با باز شدن بازار، نمادها و رنگ‌ها به‌روز می‌شوند."
+            elif layer in ("value", "vol"):
+                msg = "در این لحظه معامله‌ای ثبت نشده است (بازار بسته یا تعطیل). حجم و ارزش امروز در دسترس نیست."
+            else:
+                msg = "برای این لایه تاریخچهٔ کافی موجود نیست. چند لحظه بعد دوباره نگاه کن."
+            out.append(ft.Container(padding=14, border_radius=14, bgcolor=self.SURF, border=ft.Border.all(1, self.LINE),
                                     content=ft.Text(msg, size=11, color=self.TXT2)))
             return ft.ListView(expand=True, spacing=8, padding=ft.Padding(2, 2, 2, 6), controls=out)
         out.append(ft.Container(padding=10, border_radius=14, bgcolor=self.SURF,
@@ -242,14 +269,14 @@ class Advanced:
             pw = int(getattr(self.page, "width", 0) or 380)
         except Exception:
             pw = 380
-        tile_w = max(88, min(150, int((pw - 44) / 3)))
+        tile_w = max(90, min(160, int((pw - 40) / 3)))
         tiles = []
         for s, v in top:
             col = self._layer_color(s, layer)
-            op = 0.20 + 0.55 * min(1.0, abs(v) / maxabs)
+            opv = 0.16 + 0.5 * min(1.0, abs(v) / maxabs)
             tiles.append(ft.Container(
-                width=tile_w, height=52, padding=5, border_radius=9, bgcolor=self.op(min(0.85, op), col),
-                border=ft.Border.all(1, self.op(0.5, col)), tooltip=s.get("name") or s["sym"],
+                width=tile_w, height=52, padding=5, border_radius=10, bgcolor=self.op(min(0.78, opv), col),
+                border=ft.Border.all(1, self.op(0.45, col)), tooltip=s.get("name") or s["sym"],
                 on_click=lambda e, s=s: (self.ensure_stock(s["sym"]),
                                          S.update(map_on=False, sym_view=s["sym"], tab=0), self.render()),
                 content=ft.Column(spacing=0, alignment=ft.MainAxisAlignment.CENTER,
@@ -271,90 +298,77 @@ class Advanced:
         adv_ok = bool(caps.get("advanced_filters"))
         ff = S.get("ff") or "chg"
         fo = S.get("fo") or ">="
+
         def save_filter(_):
-            conds = S.get("fconds") or []
-            if not conds:
-                self.toast("اول یک شرط به فیلتر اضافه کن")
+            conds0 = S.get("fconds") or []
+            if not conds0:
+                self.toast("اول یک شرط اضافه کن تا بتوانی ذخیره کنی")
                 return
             sf = S.setdefault("saved_filters", [])
-            sf.insert(0, dict(name=f"فیلتر {self.fa(len(sf) + 1)}", conds=json.loads(json.dumps(conds)),
-                              comb=S.get("fcomb", "and")))
+            sf.insert(0, dict(name=f"فیلتر {self.fa(len(sf) + 1)}",
+                              conds=json.loads(json.dumps(conds0)), comb=S.get("fcomb", "and")))
             S["saved_filters"] = sf[:20]
             self.persist(); self.toast("فیلتر ذخیره شد 💾")
-        sf_rows = [ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
-            ft.Text("فیلترهای ذخیره‌شده:", size=10, color=self.TXT2)] + [
-            ft.Row(spacing=2, controls=[
-                self.pill(f["name"], False, self.GOLD,
-                          lambda e, f=f: (S.update(fconds=json.loads(json.dumps(f["conds"])),
-                                                   fcomb=f.get("comb", "and")), self.render())),
-                ft.Container(content=ft.Icon(self.IC.DELETE_OUTLINE, size=14, color=self.RED), padding=4,
-                             on_click=lambda e, f=f: (S["saved_filters"].remove(f), self.persist(), self.render()))])
-            for f in S.get("saved_filters", [])])] if S.get("saved_filters") else []
-        out = [ft.Container(height=1, bgcolor=self.LINE),
-               ft.Row(rtl=True, spacing=6, controls=[
-                   ft.Text("سازندهٔ فیلتر (بدون کدنویسی)", size=13, color=self.TXT, weight=ft.FontWeight.BOLD, expand=True),
-                   self.pill("💾 ذخیرهٔ فیلتر", False, self.BLUE, save_filter)]),
-               ft.Text("۱) فیلد را انتخاب کن ۲) عملگر و مقدار را بنویس ۳) «افزودن شرط» را بزن. "
-                       "نتیجه پایین همین صفحه، از دادهٔ واقعی نمادها، نمایش داده می‌شود.", size=9, color=self.TXT2),
-               ] + sf_rows
+
+        out = [ft.Container(height=1, bgcolor=self.LINE)]
+        out.append(ft.Container(padding=11, border_radius=14, bgcolor=self.SURF, border=ft.Border.all(1, self.LINE),
+                                content=ft.Row(rtl=True, spacing=8, controls=[
+                                    ft.Container(width=34, height=34, border_radius=11, bgcolor=self.op(0.12, self.BLUE),
+                                                 alignment=ft.Alignment(0, 0),
+                                                 content=ft.Icon(getattr(self.IC, "TUNE", None) or self.IC.FILTER_ALT,
+                                                                 size=18, color=self.BLUE)),
+                                    ft.Column(expand=True, spacing=1, controls=[
+                                        ft.Text("سازندهٔ فیلتر دلخواه", size=13, color=self.TXT, weight=ft.FontWeight.BOLD),
+                                        ft.Text("۱) فیلد را بزن  ۲) عملگر را بزن  ۳) عدد را بنویس  ۴) دکمهٔ سبز را بزن",
+                                                size=9, color=self.TXT2)])])))
         if not adv_ok:
             out.append(ft.Text("🔒 سازندهٔ فیلتر در پلن نقره‌ای و بالاتر فعال است.", size=10, color=self.ORANGE))
-        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True,
-                          controls=[self.pill(lab, ff == k, self.BLUE,
-                                              lambda e, k=k: (S.update(ff=k, fv=""), self.render()))
-                                    for k, lab in F_FIELDS]))
+            return out
+
+        def add_cond(_):
+            if ff == "ind":
+                if not caps.get("industry_filter"):
+                    self.toast("فیلتر صنایع مخصوص پلن پلاتینیوم است 🔒"); return
+                if not S.get("f_ind"):
+                    self.toast("یک صنعت انتخاب کن"); return
+                cond = dict(field=ff, op="=", val=S["f_ind"])
+            else:
+                raw = self.pnum(S.get("fv") or "")
+                try:
+                    val = float(raw)
+                except ValueError:
+                    self.toast("یک عدد وارد کن (مثلاً ۲ یا ۵) ⚠"); return
+                cond = dict(field=ff, op=fo, val=val)
+            S.setdefault("fconds", []).append(cond)
+            S["fv"] = ""
+            self.toast("شرط اضافه شد ✅ نتیجهٔ فیلتر بالای صفحه آمد")
+            self.render()
+
+        out.append(ft.Text("فیلد:", size=10, color=self.TXT2))
+        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
+            self.pill(lab, ff == k, self.BLUE, lambda e, k=k: (S.update(ff=k, fv=""), self.render()))
+            for k, lab in F_FIELDS]))
         if ff == "ind":
             inds = list(self.INDUSTRIES)[:24]
             out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
                 self.pill(g, S.get("f_ind") == g, self.GOLD,
                           lambda e, g=g: (S.update(f_ind=g), self.render())) for g in inds]))
         else:
-            vt = ft.TextField(hint_text="مقدار…", value=S.get("fv", ""), width=110, border_radius=10,
-                              filled=True, fill_color=self.SURF, border_color=self.LINE, text_size=12,
-                              color=self.TXT, content_padding=8, keyboard_type=ft.KeyboardType.NUMBER,
-                              hint_style=ft.TextStyle(color=self.TXT2),
+            vt = ft.TextField(hint_text="عدد… مثلاً ۲ یا ۵", value=S.get("fv", ""), width=118, border_radius=12,
+                              filled=True, fill_color=self.CARD, border_color=self.LINE, text_size=13,
+                              color=self.TXT, content_padding=9, keyboard_type=ft.KeyboardType.NUMBER,
+                              hint_style=ft.TextStyle(color=self.TXT2, size=11),
                               on_change=lambda e: S.__setitem__("fv", e.control.value),
                               on_submit=lambda e: add_cond(e))
-            out.append(ft.Row(rtl=True, spacing=6, controls=[
-                ft.Text(f"{dict(F_FIELDS)[ff]}:", size=11, color=self.TXT2),
-                vt,
+            out.append(ft.Row(rtl=True, spacing=6, run_spacing=6, wrap=True, controls=[
+                ft.Text("عملگر:", size=10, color=self.TXT2),
                 ft.Row(spacing=4, controls=[self.pill(lab, fo == k, self.ORANGE,
                                                       lambda e, k=k: (S.update(fo=k), self.render()))
-                                            for k, lab in F_OPS])]))
-
-        def add_cond(_):
-            if not adv_ok:
-                self.toast("سازندهٔ فیلتر در پلن نقره‌ای و بالاتر فعال است 🔒")
-                return
-            if ff == "ind":
-                if not caps.get("industry_filter"):
-                    self.toast("فیلتر صنایع مخصوص پلن پلاتینیوم است 🔒")
-                    return
-                if not S.get("f_ind"):
-                    self.toast("یک صنعت انتخاب کن")
-                    return
-                cond = dict(field=ff, op="=", val=S["f_ind"])
-            else:
-                raw = (S.get("fv") or "").strip().replace("٬", "").replace(",", "")
-                try:
-                    val = float(raw)
-                except ValueError:
-                    self.toast("مقدار عددی وارد کن ⚠")
-                    return
-                cond = dict(field=ff, op=fo, val=val)
-            S.setdefault("fconds", []).append(cond)
-            S["fv"] = ""
-            self.render()
-
-        out.append(ft.Row(rtl=True, spacing=6, controls=[
-            self.pill("＋ افزودن شرط", True, self.GREEN, add_cond),
-            ft.Text("ترکیب:", size=10, color=self.TXT2),
-            self.pill("و (AND)", S.get("fcomb", "and") == "and", self.BLUE,
-                      lambda e: (S.update(fcomb="and"), self.render())),
-            self.pill("یا (OR)", S.get("fcomb", "and") == "or", self.BLUE,
-                      lambda e: (S.update(fcomb="or"), self.render())),
-            self.pill("پاک‌کردن همه", False, self.RED,
-                      lambda e: (S.update(fconds=[]), self.render()))]))
+                                            for k, lab in F_OPS]),
+                vt]))
+        out.append(ft.Row(rtl=True, spacing=6, run_spacing=6, wrap=True, controls=[
+            self.pill("＋ افزودن شرط و نمایش نتیجه", True, self.GREEN, add_cond),
+            self.pill("💾 ذخیرهٔ فیلتر", False, self.BLUE, save_filter)]))
         conds = S.get("fconds") or []
         if conds:
             def fmt(c):
@@ -362,14 +376,37 @@ class Advanced:
                 if c["field"] == "ind":
                     return f"صنعت = {c['val']}"
                 op = dict(F_OPS).get(c["op"], c["op"])
-                return f"{fl} {op} {self.dec(c['val'], 2) if abs(c['val']) < 1000 else self.money(c['val'])}"
+                v = c["val"]
+                if c["field"] == "flow":
+                    vs = f"{self.dec(v, 1)} میلیارد تومان"
+                elif c["field"] == "val":
+                    vs = f"{self.dec(v, 1)} همت"
+                elif c["field"] in ("pe", "eps", "price"):
+                    vs = self.money(v)
+                else:
+                    vs = f"{v:.2f}".rstrip("0").rstrip(".")
+                return f"{fl} {op} {vs}"
+            chips = [ft.Container(padding=ft.Padding(9, 5, 9, 5), border_radius=10, bgcolor=self.op(0.14, self.BLUE),
+                                  content=ft.Row(spacing=5, controls=[
+                                      ft.Text(fmt(c), size=10, color=self.TXT),
+                                      ft.Container(content=ft.Icon(self.IC.CLOSE, size=13, color=self.RED), padding=2,
+                                                   on_click=lambda e, c=c: (S["fconds"].remove(c), self.render()))]))
+                     for c in conds]
+            chips.append(self.pill("پاک‌کردن همه", False, self.RED, lambda e: (S.update(fconds=[]), self.render())))
+            if len(conds) > 1:
+                chips.append(self.pill("ترکیب: " + ("و (AND)" if S.get("fcomb", "and") == "and" else "یا (OR)"), False, self.ORANGE,
+                                       lambda e: (S.update(fcomb="or" if S.get("fcomb", "and") == "and" else "and"), self.render())))
+            out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=chips))
+        if S.get("saved_filters"):
             out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
-                ft.Container(padding=ft.Padding(8, 4, 8, 4), border_radius=8, bgcolor=self.op(0.14, self.BLUE),
-                             content=ft.Row(spacing=4, controls=[
-                                 ft.Text(fmt(c), size=10, color=self.TXT),
-                                 ft.Container(content=ft.Icon(self.IC.CLOSE, size=12, color=self.RED),
-                                              on_click=lambda e, c=c: (S["fconds"].remove(c), self.render()))]))
-                for c in conds]))
+                ft.Text("ذخیره‌شده‌ها:", size=10, color=self.TXT2)] + [
+                ft.Row(spacing=2, controls=[
+                    self.pill(f["name"], False, self.GOLD,
+                              lambda e, f=f: (S.update(fconds=json.loads(json.dumps(f["conds"])),
+                                                       fcomb=f.get("comb", "and")), self.render())),
+                    ft.Container(content=ft.Icon(self.IC.DELETE_OUTLINE, size=14, color=self.RED), padding=4,
+                                 on_click=lambda e, f=f: (S["saved_filters"].remove(f), self.persist(), self.render()))])
+                for f in S.get("saved_filters", [])]))
         return out
 
     def _cond_val(self, s, field):
@@ -383,7 +420,7 @@ class Advanced:
         if field == "ratio":
             return self.ratio(s)
         if field == "flow":
-            return s.get("flow") or 0
+            return (s.get("flow") or 0) / 1000.0
         if field == "pe":
             return s.get("pe") or 0
         if field == "eps":
@@ -391,7 +428,7 @@ class Advanced:
         if field == "price":
             return s.get("price") or 0
         if field == "val":
-            return s["price"] * s.get("vol", 0) / 1000.0  # میلیارد ریال تقریبی (price*میلیون سهم/1000)
+            return (s.get("value_b") or 0) / 10.0  # همت
         if field == "ind":
             return self.GRP.get(s["sym"], "سایر")
         return None
@@ -1058,60 +1095,88 @@ class Advanced:
 
     def _gold_funds(self):
         S = self.S
-        out = [ft.Text("صندوق‌های طلا و نقره", size=12, color=self.TXT, weight=ft.FontWeight.BOLD)]
-        navfunds = [s for s in S["stocks"] if s.get("nav") and s.get("nav") > 0]
-        if navfunds:
-            out.append(ft.Text("NAV و حباب صندوق‌ها — NAV از فیلد pRedTran دیده‌بان TSETMC", size=10, color=self.GOLD, weight=ft.FontWeight.BOLD))
-            tiles = []
-            for s in navfunds[:24]:
-                nav = s["nav"]; p = s.get("price") or 0
-                b = (p - nav) / nav * 100 if (nav and p) else 0
-                col = self.GREEN if b <= 0 else (self.ORANGE if b < 3 else self.RED)
-                tiles.append(ft.Container(width=112, padding=8, border_radius=10, bgcolor=self.SURF,
-                                          border=ft.Border.all(1, self.op(0.5, col)),
-                                          content=ft.Column(spacing=1, controls=[
-                                              ft.Text(s["sym"], size=10, color=self.TXT, weight=ft.FontWeight.BOLD),
-                                              ft.Text("حباب " + self.dec(b, 2) + "٪", size=9, color=col),
-                                              ft.Text("NAV " + self.money(nav), size=8, color=self.TXT2),
-                                              ft.Text("قیمت " + self.money(p), size=8, color=self.TXT2)])))
-            out.append(ft.Row(spacing=6, run_spacing=6, wrap=True, rtl=True, controls=tiles))
-            out.append(ft.Text("رنگ‌ها: سبز = حباب منفی یا صفر • نارنجی = حباب کمتر از ۳٪ • قرمز = حباب ۳٪ یا بیشتر",
-                               size=8, color=self.TXT2))
-        else:
-            out.append(ft.Text("NAV صندوق‌ها هنوز دریافت نشده است؛ با دادهٔ زندهٔ TSETMC (فیلد pRedTran دیده‌بان) پر می‌شود.", size=9, color=self.TXT2))
-        funds = [s for s in S["stocks"] if s.get("price") and ("طلا" in (s.get("name") or "") or
-                 "طلا" in (s.get("sector") or "") or "نقره" in (s.get("name") or "") or s.get("mflow") == 7)]
-        if not funds:
-            out.append(ft.Text("برای نمایش صندوق‌های طلا/نقره، دادهٔ زندهٔ TSETMC لازم است "
-                               "(این بخش با دادهٔ واقعی نمایش داده می‌شود و در حالت نمونه خالی است).", size=9, color=self.TXT2))
+        out = []
+        fc = getattr(self, "fund_cat", None) or (lambda s: "")
+        isf = getattr(self, "is_fund", None) or (lambda s: False)
+        funds = [s for s in S["stocks"] if s.get("price") and isf(s)]
+        gold = [s for s in funds if fc(s) == "طلا"]
+        silver = [s for s in funds if fc(s) == "نقره"]
+        mode = S.get("gold_fund_mode") or "value"
+        out.append(ft.Row(rtl=True, spacing=6, controls=[
+            ft.Container(width=3, height=16, border_radius=2, bgcolor=self.GOLD),
+            ft.Text("صندوق‌های طلا و نقره", size=14, color=self.TXT, weight=ft.FontWeight.BOLD, expand=True),
+            self.chip(f"{self.fa(len(gold))} طلا • {self.fa(len(silver))} نقره", self.GOLD)]))
+        if not gold and not silver:
+            out.append(ft.Text("برای نمایش صندوق‌های طلا و نقره، دادهٔ زندهٔ TSETMC لازم است؛ با به‌روزرسانی دوباره پر می‌شود.",
+                               size=9, color=self.TXT2))
             return out
-        mode = S.get("gold_fund_mode") or "1d"
-        modes = [("1d", "بازدهی روز"), ("value", "ارزش معاملات"), ("vol", "حجم"), ("1w", "بازدهی هفته")]
-        out.append(ft.Row(spacing=5, run_spacing=5, wrap=True, rtl=True, controls=[
+        out.append(ft.Row(rtl=True, spacing=5, wrap=True, run_spacing=5, controls=[
+            ft.Text("مرتب‌سازی:", size=9, color=self.TXT2)] + [
             self.pill(lab, mode == k, self.GOLD, lambda e, k=k: (S.update(gold_fund_mode=k), self.render()))
-            for k, lab in modes]))
-        if mode == "1d":
-            funds.sort(key=lambda s: self.chg(s, "1d") or 0, reverse=True)
-        elif mode == "1w":
-            funds.sort(key=lambda s: self.real_ret(s["sym"], "1w") if self.real_ret(s["sym"], "1w") is not None else (self.chg(s, "1w") or 0), reverse=True)
-        elif mode == "value":
-            funds.sort(key=lambda s: s["price"] * s.get("vol", 0), reverse=True)
-        else:
-            funds.sort(key=lambda s: s.get("vol", 0), reverse=True)
-        for s in funds[:10]:
-            cc = self.chg(s, "1d") or 0
-            val = s["price"] * s.get("vol", 0) / 1000.0
-            met = {"1d": self.dec(cc, 2) + "٪", "value": self.money(val) + " م.ر", "vol": self.dec(s.get("vol", 0), 0) + " م.سهم",
-                   "1w": self.dec(self.real_ret(s["sym"], "1w") if self.real_ret(s["sym"], "1w") is not None else (self.chg(s, "1w") or 0), 2) + "٪"}[mode]
-            out.append(ft.Container(padding=8, border_radius=10, bgcolor=self.SURF, border=ft.Border.all(1, self.LINE),
-                                    content=ft.Row(rtl=True, spacing=6, controls=[
-                                        ft.Column(expand=True, spacing=0, controls=[
-                                            ft.Text(s["sym"], size=11, color=self.TXT, weight=ft.FontWeight.BOLD),
-                                            ft.Text(s["name"], size=8, color=self.TXT2, max_lines=1)]),
-                                        ft.Text(self.money(s["price"]), size=10, color=self.TXT),
-                                        self.chip(met, self.GREEN if cc >= 0 else self.RED)])))
-        out.append(ft.Text("فهرست و بازدهی از دیده‌بان زندهٔ TSETMC است؛ NAV از فیلد pRedTran همان دیده‌بان خوانده می‌شود. "
-                           "«نقشهٔ ۴۸ حالتهٔ» اختصاصی گزارش پیاده نشده و جایش نقشهٔ حباب بالا آمده است.", size=8, color=self.TXT2))
+            for k, lab in (("value", "ارزش معاملات"), ("vol", "حجم معاملات"), ("chg", "بازدهی روز"))]))
+
+        def sort_items(items):
+            items = list(items)
+            if mode == "vol":
+                items.sort(key=lambda s: s.get("vol") or 0, reverse=True)
+            elif mode == "chg":
+                items.sort(key=lambda s: s.get("d") or 0, reverse=True)
+            else:
+                items.sort(key=lambda s: s.get("value_b") or 0, reverse=True)
+            return items
+
+        def open_fund(sy):
+            self.ensure_stock(sy)
+            S.update(tab=0, sym_view=sy, map_on=False)
+            self.render()
+
+        def rows_for(title, col, items):
+            if not items:
+                return []
+            part = [ft.Row(rtl=True, spacing=6, controls=[
+                ft.Container(width=3, height=14, border_radius=2, bgcolor=col),
+                ft.Text(title, size=11, color=col, weight=ft.FontWeight.BOLD, expand=True),
+                self.chip(self.fa(len(items)) + " صندوق", col)])]
+            part.append(ft.Row(rtl=True, spacing=4, controls=[
+                ft.Text("نماد / نام", size=8, color=self.DIM, expand=4),
+                ft.Text("قیمت / تغییر", size=8, color=self.DIM, expand=3, text_align=ft.TextAlign.LEFT),
+                ft.Text("ارزش / حجم", size=8, color=self.DIM, expand=3, text_align=ft.TextAlign.LEFT)]))
+            for s in sort_items(items)[:15]:
+                cc = s.get("d") or 0
+                val = (s.get("value_b") or 0) / 10.0
+                vol = s.get("vol") or 0
+                nav = s.get("nav") or 0
+                p = s.get("price") or 0
+                body = ft.Row(rtl=True, spacing=4, controls=[
+                    ft.Container(expand=4, content=ft.Column(spacing=0, controls=[
+                        ft.Text(s["sym"], size=12, color=self.TXT, weight=ft.FontWeight.BOLD),
+                        ft.Text(s.get("name") or "", size=8, color=self.TXT2, max_lines=1)])),
+                    ft.Container(expand=3, content=ft.Column(spacing=0, controls=[
+                        ft.Text(self.money(s.get("last") or p), size=10, color=self.TXT),
+                        ft.Text(("▲ " if cc >= 0 else "▼ ") + self.dec(abs(cc), 2) + "٪", size=9,
+                                color=self.GREEN if cc >= 0 else self.RED)])),
+                    ft.Container(expand=3, content=ft.Column(spacing=0, controls=[
+                        ft.Text((self.dec(val, 1) + " همت") if val else "—", size=10, color=self.TXT2),
+                        ft.Text((self.dec(vol, 1) + " م سهم") if vol else "—", size=8, color=self.DIM)]))])
+                if nav and p:
+                    bub = (p - nav) / nav * 100
+                    bcol = self.GREEN if bub <= 0 else (self.ORANGE if bub < 3 else self.RED)
+                    content = ft.Column(spacing=4, controls=[body, ft.Row(rtl=True, spacing=5, controls=[
+                        self.chip("NAV " + self.money(nav), self.TXT2),
+                        self.chip("حباب " + self.dec(bub, 2) + "٪", bcol)])])
+                else:
+                    content = body
+                part.append(ft.Container(padding=8, border_radius=12, bgcolor=self.SURF,
+                                         border=ft.Border.all(1, self.LINE),
+                                         on_click=lambda e, sy=s["sym"]: open_fund(sy),
+                                         content=content))
+            return part
+
+        out += rows_for("صندوق‌های طلا", self.GOLD, gold)
+        out += rows_for("صندوق‌های نقره", self.BLUE, silver)
+        out.append(ft.Text("دسته‌بندی از روی نماد و نام رسمی صندوق‌ها است. NAV و حباب از فیلد pRedTran دیده‌بان TSETMC "
+                           "خوانده می‌شود؛ سبز = حباب منفی یا صفر، نارنجی = کمتر از ۳٪، قرمز = ۳٪ یا بیشتر. "
+                           "این جدول فقط تحلیل است و خرید/فروش ندارد.", size=8, color=self.DIM))
         return out
 
     # ================= اخبار و بولتن =================
