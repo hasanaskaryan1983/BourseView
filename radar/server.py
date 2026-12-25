@@ -136,9 +136,11 @@ AVG_CACHE = {"day": "", "avg": {}}
 DATA_VER = [0]       # با هر به‌روزرسانی پایگاه‌دادهٔ تاریخچه زیاد می‌شود
 ROWS_CACHE = {"ver": -1, "hist": None, "names": None, "ct": None, "ctnames": None, "adj": None}
 TOPS_CACHE = {}       # n -> (ver, ts, result)
-TOPS_TTL = 12.0       # ثانیه
+TOPS_TTL = 30.0       # ثانیه؛ بعد از آن پاسخ کهنه فوری برمی‌گردد و تازه‌سازی در پس‌زمینه انجام می‌شود
+TOPS_BUSY = set()
 IND_CACHE = {"ver": -1, "ts": 0.0, "data": None}
-IND_TTL = 45.0        # ثانیه
+IND_TTL = 60.0        # ثانیه؛ مثل بالا
+IND_BUSY = [False]
 CFG = dict(DEFAULTS)
 SETTINGS_LOADED = [False]
 
@@ -1679,16 +1681,36 @@ def window_slice(bars, days):
     return [b for b in bars if int(num(b[0])) > target]
 
 
+def _tops_refresh(n, ver):
+    try:
+        res = _tops_compute(n)
+        with LOCK:
+            if DATA_VER[0] == ver:
+                TOPS_CACHE[n] = (ver, time.time(), res)
+    except Exception:
+        pass
+    finally:
+        with LOCK:
+            TOPS_BUSY.discard(n)
+
+
 def tops_for(n):
-    # کش کوتاه‌مدت: هر بازه یک بار در هر چند ثانیه حساب می‌شود
+    # نتیجهٔ هر بازه در حافظه می‌ماند؛ اگر کهنه شد، همان فوری برمی‌گردد و در پس‌زمینه تازه می‌شود
     with LOCK:
         ver = DATA_VER[0]
         hit = TOPS_CACHE.get(n)
-        if hit and hit[0] == ver and time.time() - hit[1] < TOPS_TTL:
+        if hit and hit[0] != ver:
+            TOPS_CACHE.pop(n, None)
+            hit = None
+        if hit is not None:
+            if time.time() - hit[1] >= TOPS_TTL and n not in TOPS_BUSY:
+                TOPS_BUSY.add(n)
+                threading.Thread(target=_tops_refresh, args=(n, ver), daemon=True).start()
             return hit[2]
     res = _tops_compute(n)
     with LOCK:
-        TOPS_CACHE[n] = (DATA_VER[0], time.time(), res)
+        if DATA_VER[0] == ver:
+            TOPS_CACHE[n] = (ver, time.time(), res)
     return res
 
 
@@ -2075,14 +2097,37 @@ def weekly_closes(rows, events=None):
     return [b[1] for b in weekly_bars(rows, events)]
 
 
+def _ind_refresh(ver):
+    try:
+        res = _indicators_compute()
+        with LOCK:
+            if DATA_VER[0] == ver:
+                IND_CACHE.update(ver=ver, ts=time.time(), data=res)
+    except Exception:
+        pass
+    finally:
+        with LOCK:
+            IND_BUSY[0] = False
+
+
 def indicators_all():
+    # مثل tops: نتیجه در حافظه می‌ماند و تازه‌سازی کهنه‌شده در پس‌زمینه است
     with LOCK:
-        if (IND_CACHE["data"] is not None and IND_CACHE["ver"] == DATA_VER[0]
-                and time.time() - IND_CACHE["ts"] < IND_TTL):
-            return IND_CACHE["data"]
+        ver = DATA_VER[0]
+        hit = IND_CACHE["data"]
+        if hit is not None and IND_CACHE["ver"] != ver:
+            IND_CACHE["data"] = None
+            IND_CACHE["ver"] = -1
+            hit = None
+        if hit is not None:
+            if time.time() - IND_CACHE["ts"] >= IND_TTL and not IND_BUSY[0]:
+                IND_BUSY[0] = True
+                threading.Thread(target=_ind_refresh, args=(ver,), daemon=True).start()
+            return hit
     res = _indicators_compute()
     with LOCK:
-        IND_CACHE.update(ver=DATA_VER[0], ts=time.time(), data=res)
+        if DATA_VER[0] == ver:
+            IND_CACHE.update(ver=ver, ts=time.time(), data=res)
     return res
 
 

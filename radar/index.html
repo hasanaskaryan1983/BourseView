@@ -353,6 +353,7 @@ let smartMode = "in";
 let period = "1w";
 let kind = "volume";
 let topsData = {};
+let topsBusy = {};
 let topsLoading = false;
 let indData = null;
 let indTf = "daily";
@@ -363,6 +364,28 @@ let soundOn = false;
 let audioCtx = null;
 let toastTimer = null;
 let alertsList = [];
+
+/* ---------- cache (حفظ نتایج بین تب‌ها و رفرش) ---------- */
+const CACHE_KEY = "radar_cache_v2";
+function tehranDayStr() {
+  try { return new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Tehran"}).format(new Date()); }
+  catch (e) { return new Date().toISOString().slice(0, 10); }
+}
+function saveCache() {
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify({day: tehranDayStr(), tops: topsData, ind: indData})); } catch (e) {}
+}
+function restoreCache() {
+  try {
+    const c = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+    if (!c || c.day !== tehranDayStr()) return;
+    if (c.tops && typeof c.tops === "object") topsData = c.tops;
+    if (c.ind && typeof c.ind === "object") indData = c.ind;
+  } catch (e) {}
+}
+restoreCache();
+function cacheFresh(ts, ttlMs) { return !!ts && (Date.now() - ts) < ttlMs; }
+function topsTtl() { return (live && live.market_open) ? 30000 : 900000; }
+function indTtl() { return (live && live.market_open) ? 60000 : 1800000; }
 
 /* ---------- sound / notification ---------- */
 function initAudio() {
@@ -671,7 +694,7 @@ function buildChips() {
   pc.innerHTML = Object.keys(P_LABELS).map(k => "<button data-p='" + k + "'" + (k === period ? " class='on'" : "") + ">" + P_LABELS[k] + "</button>").join("");
   pc.onclick = (e) => {
     const b = e.target.closest("button"); if (!b) return;
-    period = b.dataset.p; buildChips(); loadTops(true);
+    period = b.dataset.p; buildChips(); loadTops();
   };
   const kc = $("#kindChips");
   kc.innerHTML = Object.keys(K_LABELS).map(k => "<button data-k='" + k + "'" + (k === kind ? " class='on'" : "") + ">" + K_LABELS[k] + "</button>").join("");
@@ -681,19 +704,28 @@ function buildChips() {
   };
 }
 async function loadTops(force) {
-  const n = P_DAYS[period];
-  if (!force && topsData[period]) { renderTops(); return; }
+  const p = period;
+  const n = P_DAYS[p];
+  const cached = topsData[p];
+  if (cached) renderTops();
+  else $("#topsBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال محاسبه…</div>";
+  if (cached && !force && cacheFresh(cached._ts, topsTtl())) return;
+  if (topsBusy[p]) return;
+  topsBusy[p] = true;
   topsLoading = true;
-  $("#topsBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال محاسبه…</div>";
   try {
     const r = await fetch("/api/tops?n=" + n, {cache: "no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
-    topsData[period] = j;
+    j._ts = Date.now();
+    topsData[p] = j;
+    saveCache();
     if (curTab === "tops") renderTops();
   } catch (e) {
-    $("#topsBody").innerHTML = emptyBox("خطا در محاسبه: " + esc(e.message));
+    if (!cached) $("#topsBody").innerHTML = emptyBox("خطا در محاسبه: " + esc(e.message));
   }
   topsLoading = false;
+  topsBusy[p] = false;
 }
 function renderTops() {
   buildChips();
@@ -751,16 +783,21 @@ function trendMatch(r, key, wmap) {
   return true;
 }
 async function loadIndicators(force) {
-  if (indData && !force) { renderIndicators(); return; }
+  if (indData) renderIndicators();
+  else $("#indBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال محاسبهٔ اندیکاتورهای روند…</div>";
+  if (indData && !force && cacheFresh(indData._ts, indTtl())) return;
   if (indLoading) return;
   indLoading = true;
-  $("#indBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال محاسبهٔ اندیکاتورهای روند…</div>";
   try {
     const r = await fetch("/api/indicators", {cache: "no-store"});
-    indData = await r.json();
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    j._ts = Date.now();
+    indData = j;
+    saveCache();
     if (curTab === "ind") renderIndicators();
   } catch (e) {
-    $("#indBody").innerHTML = emptyBox("خطا در محاسبه: " + esc(e.message));
+    if (!indData) $("#indBody").innerHTML = emptyBox("خطا در محاسبه: " + esc(e.message));
   }
   indLoading = false;
 }
