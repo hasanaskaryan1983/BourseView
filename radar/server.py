@@ -1535,9 +1535,12 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html"):
                 html = INDEX_HTML.read_text(encoding="utf-8") if INDEX_HTML.exists() else "<h1>index.html missing</h1>"
                 self._send(200, html, "text/html; charset=utf-8")
-            elif path == "/font":
-                if FONT_PATH.exists():
-                    self._send(200, FONT_PATH.read_bytes(), "font/ttf")
+            elif path in ("/font", "/font-med", "/font-semi", "/font-bold"):
+                names = {"/font": "Vazirmatn-Regular.ttf", "/font-med": "Vazirmatn-Medium.ttf",
+                         "/font-semi": "Vazirmatn-SemiBold.ttf", "/font-bold": "Vazirmatn-Bold.ttf"}
+                fp = FONT_PATH.parent / names[path]
+                if fp.exists():
+                    self._send(200, fp.read_bytes(), "font/ttf")
                 else:
                     self._send(404, "no font", "text/plain")
             elif path == "/favicon.ico":

@@ -5,118 +5,165 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>رادار بازار</title>
 <style>
-@font-face { font-family: "Vazir"; src: url("/font") format("truetype"); font-display: swap; }
+@font-face { font-family: "Vazir"; src: url("/font") format("truetype"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Vazir"; src: url("/font-med") format("truetype"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Vazir"; src: url("/font-semi") format("truetype"); font-weight: 600; font-display: swap; }
+@font-face { font-family: "Vazir"; src: url("/font-bold") format("truetype"); font-weight: 700; font-display: swap; }
 :root{
-  --bg:#0a101c; --bg2:#0e1726; --card:#111b2c; --card2:#0d1626; --line:#22334c;
-  --txt:#edf3fb; --txt2:#8c9db5; --dim:#64768f;
-  --green:#2bc48a; --red:#f25f7a; --orange:#f5a45b; --gold:#f2c14e; --blue:#5aa9f8; --acc:#36d1bc;
-  --shadow:0 8px 24px rgba(0,0,0,.28);
+  --bg:#070c15; --bg2:#0c1424; --card:rgba(19,30,49,.84); --card2:rgba(10,18,32,.72); --line:rgba(126,156,198,.15); --line2:rgba(126,156,198,.3);
+  --txt:#eef4fc; --txt2:#93a4bd; --dim:#66788f;
+  --green:#25c78c; --red:#ff5f7b; --orange:#ffa657; --gold:#f6c453; --blue:#5ea9fb; --acc:#30d5bf; --acc2:#4f9cf7;
+  --shadow:0 16px 36px -18px rgba(0,0,0,.7);
+  --ease:cubic-bezier(.2,.7,.3,1);
 }
 *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
-html,body{margin:0; padding:0; background:linear-gradient(180deg,#080d17,#0c1524 45%,#0a111e); color:var(--txt);
-  font-family:"Vazir", Tahoma, system-ui, sans-serif; font-size:14px; line-height:1.65; min-height:100%}
-body{padding-bottom:86px}
-button{font-family:inherit; cursor:pointer; color:var(--txt); background:var(--card); border:1px solid var(--line);
-  border-radius:999px; padding:6px 11px; font-size:12px; transition:.15s}
-button:hover{border-color:#3a5378}
-button.on{background:rgba(54,209,188,.15); border-color:var(--acc); color:var(--acc)}
-input,select{font-family:inherit; color:var(--txt); background:var(--bg2); border:1px solid var(--line); border-radius:9px;
-  padding:6px 9px; font-size:13px; width:100%}
+html{background:#060b14; scroll-behavior:smooth}
+html,body{margin:0; padding:0; color:var(--txt); font-family:"Vazir", Tahoma, system-ui, sans-serif; font-size:14px; line-height:1.7; min-height:100%;
+  -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale; text-rendering:optimizeLegibility}
+body{padding-bottom:106px; overflow-x:hidden;
+  background:
+    radial-gradient(70% 36% at 88% -4%, rgba(48,213,191,.13), transparent 70%),
+    radial-gradient(60% 32% at 4% 6%, rgba(79,156,247,.12), transparent 70%),
+    linear-gradient(180deg,#060b14,#0a1322 55%,#070c15) fixed}
+button{font-family:inherit; cursor:pointer; color:var(--txt); background:rgba(22,35,56,.72); border:1px solid var(--line);
+  border-radius:999px; padding:6px 12px; font-size:12px; font-weight:500;
+  transition:transform .15s var(--ease), border-color .2s, background .2s, color .2s, box-shadow .2s}
+button:hover{border-color:var(--line2); background:rgba(29,46,72,.85)}
+button:active{transform:scale(.96)}
+button.on{background:linear-gradient(135deg,rgba(48,213,191,.2),rgba(79,156,247,.16)); border-color:rgba(48,213,191,.55); color:#9ff5e8;
+  box-shadow:0 0 20px -8px rgba(48,213,191,.75)}
+input,select{font-family:inherit; color:var(--txt); background:rgba(8,14,25,.78); border:1px solid var(--line); border-radius:10px;
+  padding:7px 10px; font-size:13px; width:100%; transition:border-color .2s, box-shadow .2s}
+input:focus,select:focus{outline:none; border-color:rgba(48,213,191,.55); box-shadow:0 0 0 3px rgba(48,213,191,.12)}
 input[type=checkbox]{width:18px; height:18px; accent-color:var(--acc)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid rgba(48,213,191,.6); outline-offset:2px}
 a{color:var(--blue)}
+code{font-size:10.5px; background:rgba(8,14,25,.7); border:1px solid var(--line); border-radius:6px; padding:1px 5px; direction:ltr; display:inline-block}
 .hidden{display:none !important}
-.top{position:sticky; top:0; z-index:20; padding:10px 12px 8px; display:flex; align-items:center; justify-content:space-between;
-  gap:8px; background:rgba(10,16,28,.94); backdrop-filter:blur(8px); border-bottom:1px solid rgba(34,51,76,.7)}
-.brand{display:flex; align-items:center; gap:9px; min-width:0}
-.logo{width:36px; height:36px; border-radius:11px; background:linear-gradient(135deg,#36d1bc,#2b7fd4); display:grid; place-items:center;
-  font-weight:700; font-size:11px; color:#06121a; flex:none}
-.brand h1{font-size:15px; margin:0; font-weight:700; white-space:nowrap}
+.top{position:sticky; top:0; z-index:20; padding:11px 14px 9px; display:flex; align-items:center; justify-content:space-between; gap:10px;
+  background:rgba(7,12,21,.82); -webkit-backdrop-filter:blur(16px) saturate(1.3); backdrop-filter:blur(16px) saturate(1.3); border-bottom:1px solid var(--line)}
+.brand{display:flex; align-items:center; gap:10px; min-width:0}
+.logo{width:38px; height:38px; border-radius:12px; background:linear-gradient(135deg,#30d5bf,#4f9cf7); display:grid; place-items:center;
+  font-weight:700; font-size:11px; color:#04121a; flex:none; box-shadow:0 6px 18px -6px rgba(48,213,191,.7), inset 0 1px 0 rgba(255,255,255,.35)}
+.brand h1{font-size:15.5px; margin:0; font-weight:700; letter-spacing:-.2px; white-space:nowrap}
 .brand p{margin:0; font-size:10.5px; color:var(--txt2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:190px}
 .hbtns{display:flex; gap:5px; flex:none}
-.hbtns button{padding:5px 8px; font-size:11px}
-.statusline{display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:7px 12px 2px; font-size:11px; color:var(--txt2)}
-.pill{display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; border:1px solid var(--line); background:var(--card2); font-size:11px}
-.pill.open{color:var(--green); border-color:rgba(43,196,138,.45); background:rgba(43,196,138,.08)}
+.hbtns button{padding:5px 9px; font-size:11px}
+.statusline{display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:8px 12px 2px; font-size:11px; color:var(--txt2)}
+.pill{display:inline-flex; align-items:center; gap:6px; padding:2px 9px; border-radius:999px; border:1px solid var(--line); background:rgba(13,23,39,.72); font-size:11px}
+.pill.open{color:#7df0d8; border-color:rgba(48,213,191,.4); background:rgba(48,213,191,.09)}
+.pill.open::before{content:""; width:6px; height:6px; border-radius:50%; background:var(--green); box-shadow:0 0 8px var(--green); animation:pulse 1.8s ease-in-out infinite}
 .pill.closed{color:var(--txt2)}
-.pill.demo{color:var(--orange); border-color:rgba(245,164,91,.5); background:rgba(245,164,91,.1)}
-.pill.warn{color:var(--orange); border-color:rgba(245,164,91,.4)}
-main{max-width:820px; margin:0 auto; padding:8px 10px 10px}
+.pill.demo{color:var(--orange); border-color:rgba(255,166,87,.5); background:rgba(255,166,87,.1)}
+.pill.warn{color:var(--orange); border-color:rgba(255,166,87,.4)}
+main{max-width:820px; margin:0 auto; padding:8px 11px 10px}
 .tab{display:none}
-.tab.active{display:block}
-.card{background:linear-gradient(180deg,var(--card),var(--card2)); border:1px solid var(--line); border-radius:14px;
-  padding:10px 10px 8px; margin:9px 0; box-shadow:var(--shadow)}
-.ch{display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:7px; flex-wrap:wrap}
-.ch h2{font-size:13px; margin:0; font-weight:700}
+.tab.active{display:block; animation:tabIn .28s var(--ease)}
+.tab.active .card{animation:cardIn .4s var(--ease) both}
+.tab.active .card:nth-child(2){animation-delay:.045s}
+.tab.active .card:nth-child(3){animation-delay:.09s}
+.tab.active .card:nth-child(4){animation-delay:.135s}
+.tab.active .card:nth-child(5){animation-delay:.18s}
+.card{position:relative; background:linear-gradient(180deg,rgba(21,33,54,.86),rgba(11,19,34,.9)); border:1px solid var(--line);
+  border-radius:18px; padding:12px 12px 10px; margin:11px 0; box-shadow:var(--shadow), inset 0 1px 0 rgba(255,255,255,.045); transition:border-color .25s}
+.card::before{content:""; position:absolute; top:0; right:14%; left:14%; height:1px; pointer-events:none;
+  background:linear-gradient(90deg,transparent,rgba(160,220,255,.35),transparent)}
+.ch{display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:9px; flex-wrap:wrap}
+.ch h2{display:flex; align-items:center; gap:7px; font-size:13.5px; margin:0; font-weight:600; letter-spacing:-.1px}
+.ch h2::before{content:""; width:3px; height:15px; border-radius:3px; flex:none; background:linear-gradient(180deg,var(--acc),var(--acc2)); box-shadow:0 0 10px rgba(48,213,191,.6)}
 .muted{color:var(--txt2); font-size:11px}
-.hint{color:var(--txt2); font-size:11px; margin:4px 0 7px; line-height:1.7}
-.stats{display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin:6px 0}
-.stat{background:var(--card2); border:1px solid var(--line); border-radius:11px; padding:6px 8px}
-.stat b{display:block; font-size:15px; font-weight:700}
+.hint{color:var(--txt2); font-size:11px; margin:4px 0 8px; line-height:1.8}
+.stats{display:grid; grid-template-columns:repeat(3,1fr); gap:7px; margin:8px 0 2px}
+.tab.active .stats .stat{animation:cardIn .38s var(--ease) both}
+.tab.active .stats .stat:nth-child(2){animation-delay:.03s}
+.tab.active .stats .stat:nth-child(3){animation-delay:.06s}
+.tab.active .stats .stat:nth-child(4){animation-delay:.09s}
+.tab.active .stats .stat:nth-child(5){animation-delay:.12s}
+.tab.active .stats .stat:nth-child(6){animation-delay:.15s}
+.stat{position:relative; background:linear-gradient(180deg,rgba(21,33,54,.86),rgba(11,19,34,.9)); border:1px solid var(--line); border-radius:14px;
+  padding:8px 9px; box-shadow:var(--shadow); transition:transform .2s var(--ease), border-color .2s}
+.stat:hover{transform:translateY(-1px); border-color:var(--line2)}
+.stat b{display:block; font-size:16.5px; font-weight:700; line-height:1.4; font-variant-numeric:tabular-nums}
 .stat span{font-size:10.5px; color:var(--txt2)}
-.chips{display:flex; flex-wrap:wrap; gap:5px; margin:3px 0 7px}
-.chips button{padding:4px 9px; font-size:11.5px}
-.tblwrap{overflow-x:auto; border-radius:9px; border:1px solid rgba(34,51,76,.65); scrollbar-width:thin; scrollbar-color:#2a3d59 transparent}
-.tblwrap::-webkit-scrollbar{height:6px}
-.tblwrap::-webkit-scrollbar-thumb{background:#2a3d59; border-radius:99px}
+.chips{display:flex; flex-wrap:wrap; gap:5px; margin:3px 0 8px}
+.chips button{padding:4px 10px; font-size:11.5px; border-radius:11px}
+.tblwrap{overflow:auto; border-radius:12px; border:1px solid var(--line); background:rgba(7,13,24,.45); scrollbar-width:thin; scrollbar-color:#2b4162 transparent; -webkit-overflow-scrolling:touch}
+.tblwrap::-webkit-scrollbar{height:6px; width:6px}
+.tblwrap::-webkit-scrollbar-thumb{background:#2b4162; border-radius:99px}
 .tblwrap::-webkit-scrollbar-track{background:transparent}
-table{width:100%; border-collapse:collapse; font-size:11.5px; min-width:0}
-th{color:var(--txt2); font-weight:500; font-size:10.3px; text-align:right; padding:6px 5px; background:rgba(14,23,38,.85); white-space:nowrap}
-td{padding:5px 4px; border-top:1px solid rgba(34,51,76,.5); white-space:nowrap; vertical-align:middle; font-size:11px}
-td small{display:block; font-size:10px; color:var(--txt2); line-height:1.45}
-th{padding:5px 4px}
+table{width:100%; border-collapse:separate; border-spacing:0; font-size:11.5px; font-variant-numeric:tabular-nums; min-width:0}
+thead th{position:sticky; top:0; z-index:1; background:#111d31; color:var(--txt2); font-weight:600; font-size:10.3px; text-align:right; padding:7px 6px; white-space:nowrap; border-bottom:1px solid var(--line)}
+td{padding:6px 6px; border-top:1px solid rgba(126,156,198,.09); white-space:nowrap; vertical-align:middle; font-size:11.5px}
+tbody tr:first-child td{border-top:0}
+td small{display:block; font-size:10px; color:var(--txt2); line-height:1.5}
 tr.row{cursor:pointer}
-tr.row:hover td{background:rgba(90,169,248,.06)}
-td.sym b{font-weight:700}
+tbody tr{transition:background .15s}
+tbody tr:hover{background:rgba(79,156,247,.08)}
+td.sym b{font-weight:600}
 td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; overflow:hidden; text-overflow:ellipsis}
 .pos{color:var(--green)} .neg{color:var(--red)} .or{color:var(--orange)} .gd{color:var(--gold)} .bl{color:var(--blue)}
-.empty{padding:14px 8px; color:var(--txt2); font-size:12px; text-align:center}
-.badge{display:inline-block; padding:1px 7px; border-radius:999px; font-size:10px; border:1px solid var(--line)}
-.badge.red{color:var(--red); border-color:rgba(242,95,122,.4); background:rgba(242,95,122,.08)}
-.badge.green{color:var(--green); border-color:rgba(43,196,138,.4); background:rgba(43,196,138,.08)}
-.badge.orange{color:var(--orange); border-color:rgba(245,164,91,.4); background:rgba(245,164,91,.08)}
-.badge.blue{color:var(--blue); border-color:rgba(90,169,248,.4); background:rgba(90,169,248,.08)}
+.empty{padding:20px 10px; color:var(--txt2); font-size:12px; text-align:center; line-height:1.9}
+.badge{display:inline-block; padding:1px 8px; border-radius:999px; font-size:10px; font-weight:500; border:1px solid var(--line); background:rgba(13,23,39,.6)}
+.badge.red{color:var(--red); border-color:rgba(255,95,123,.4); background:rgba(255,95,123,.09)}
+.badge.green{color:var(--green); border-color:rgba(37,199,140,.4); background:rgba(37,199,140,.09)}
+.badge.orange{color:var(--orange); border-color:rgba(255,166,87,.4); background:rgba(255,166,87,.09)}
+.badge.blue{color:var(--blue); border-color:rgba(94,169,251,.4); background:rgba(94,169,251,.09)}
 .badge.gray{color:var(--txt2)}
-.bottom{position:fixed; left:0; right:0; bottom:0; z-index:30; display:flex; justify-content:center; gap:6px;
-  padding:8px 10px calc(8px + env(safe-area-inset-bottom)); background:rgba(10,16,28,.96); border-top:1px solid var(--line); backdrop-filter:blur(8px)}
-.bottom button{flex:1; max-width:190px; border-radius:12px; padding:8px 4px; font-size:12px; background:transparent; border-color:transparent; color:var(--txt2)}
-.bottom button.on{background:rgba(54,209,188,.14); border-color:rgba(54,209,188,.55); color:var(--acc)}
-.toast{position:fixed; left:12px; right:12px; bottom:78px; z-index:60; background:#12233a; border:1px solid var(--acc);
-  border-radius:13px; padding:10px 12px; box-shadow:0 10px 30px rgba(0,0,0,.5); font-size:12.5px; max-width:600px; margin:0 auto}
-.toast.red{border-color:var(--red)} .toast.green{border-color:var(--green)} .toast.orange{border-color:var(--orange)}
-.toast b{display:block; font-size:13px; margin-bottom:2px}
-.modal{position:fixed; inset:0; z-index:80; background:rgba(3,7,14,.72); display:flex; align-items:flex-end; justify-content:center}
-.sheet{background:#0e1829; border:1px solid var(--line); border-radius:18px 18px 0 0; width:100%; max-width:720px; max-height:88vh;
-  overflow-y:auto; padding:14px 12px calc(18px + env(safe-area-inset-bottom)); position:relative}
-.sheet .x{position:sticky; top:0; float:left; padding:4px 9px; z-index:2}
-.kv{display:grid; grid-template-columns:repeat(2,1fr); gap:6px; margin:8px 0}
-.kv div{background:var(--card2); border:1px solid var(--line); border-radius:9px; padding:6px 8px; font-size:11.5px}
+.bottom{position:fixed; left:50%; transform:translateX(-50%); bottom:calc(12px + env(safe-area-inset-bottom)); z-index:30; display:flex; gap:4px;
+  width:calc(100% - 24px); max-width:470px; padding:6px; border-radius:20px; background:rgba(9,16,29,.9);
+  -webkit-backdrop-filter:blur(18px) saturate(1.3); backdrop-filter:blur(18px) saturate(1.3); border:1px solid var(--line); box-shadow:0 14px 40px -8px rgba(0,0,0,.75)}
+.bottom button{flex:1; display:flex; flex-direction:column; align-items:center; gap:2px; border-radius:14px; padding:7px 2px 6px;
+  font-size:10.5px; font-weight:500; background:transparent; border:1px solid transparent; color:var(--txt2); transition:transform .15s var(--ease), background .2s, color .2s, border-color .2s, box-shadow .2s}
+.bottom button svg{width:19px; height:19px; stroke:currentColor; fill:none; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round}
+.bottom button.on{background:linear-gradient(135deg,rgba(48,213,191,.2),rgba(79,156,247,.15)); border-color:rgba(48,213,191,.4); color:#b9fbf1; box-shadow:0 0 22px -8px rgba(48,213,191,.75)}
+.toast{position:fixed; left:12px; right:12px; bottom:104px; z-index:60; background:linear-gradient(180deg,#15263f,#0e1b2f); border:1px solid rgba(48,213,191,.5);
+  border-radius:16px; padding:11px 14px; box-shadow:0 18px 44px -10px rgba(0,0,0,.75); font-size:12.5px; max-width:600px; margin:0 auto;
+  animation:toastIn .32s cubic-bezier(.2,.8,.2,1.15)}
+.toast.red{border-color:rgba(255,95,123,.6)} .toast.green{border-color:rgba(37,199,140,.55)} .toast.orange{border-color:rgba(255,166,87,.6)}
+.toast b{display:block; font-size:13px; margin-bottom:2px; font-weight:600}
+.modal{position:fixed; inset:0; z-index:80; background:rgba(3,7,14,.72); -webkit-backdrop-filter:blur(5px); backdrop-filter:blur(5px); display:flex; align-items:flex-end; justify-content:center; animation:fadeIn .2s ease}
+.sheet{background:linear-gradient(180deg,#12203a,#0b1628); border:1px solid var(--line); border-radius:22px 22px 0 0; width:100%; max-width:720px; max-height:88vh;
+  overflow-y:auto; padding:8px 13px calc(20px + env(safe-area-inset-bottom)); position:relative; box-shadow:0 -18px 50px -10px rgba(0,0,0,.7);
+  animation:sheetIn .34s cubic-bezier(.2,.85,.25,1); scrollbar-width:thin; scrollbar-color:#2b4162 transparent}
+.sheet::before{content:""; display:block; width:42px; height:4px; border-radius:99px; background:#2c4467; margin:4px auto 10px}
+.sheet .x{position:sticky; top:0; float:left; width:30px; height:30px; padding:0; display:grid; place-items:center; border-radius:10px; z-index:3; background:rgba(20,33,54,.92); font-size:12px}
+.kv{display:grid; grid-template-columns:repeat(2,1fr); gap:7px; margin:9px 0}
+.kv div{background:rgba(9,16,29,.6); border:1px solid var(--line); border-radius:11px; padding:7px 9px; font-size:11.5px; font-variant-numeric:tabular-nums}
 .kv span{display:block; color:var(--txt2); font-size:10px}
-.indgrid{display:grid; grid-template-columns:1fr 1fr; gap:7px; margin:8px 0}
-.indbox{background:var(--card2); border:1px solid var(--line); border-radius:11px; padding:8px}
-.indbox h4{margin:0 0 4px; font-size:11.5px; color:var(--txt2); font-weight:500}
+.indgrid{display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:9px 0}
+.indbox{background:rgba(9,16,29,.6); border:1px solid var(--line); border-radius:13px; padding:9px}
+.indbox h4{margin:0 0 5px; font-size:11.5px; color:var(--txt2); font-weight:500}
 .indbox b{font-size:15px}
-.setrow{display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 0; border-bottom:1px solid rgba(34,51,76,.45); font-size:12px}
+.setrow{display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 0; border-bottom:1px solid rgba(126,156,198,.1); font-size:12px}
 .setrow:last-child{border-bottom:0}
 .setrow label{flex:1; color:var(--txt)}
 .setrow input[type=number]{width:92px; text-align:center}
 .setrow input[type=checkbox]{width:20px; height:20px}
-.alertItem{display:flex; gap:8px; align-items:flex-start; padding:8px 4px; border-bottom:1px solid rgba(34,51,76,.45); font-size:12px}
+.alertItem{display:flex; gap:9px; align-items:flex-start; padding:9px 4px; border-bottom:1px solid rgba(126,156,198,.1); font-size:12px; transition:background .15s; border-radius:10px}
+.alertItem:hover{background:rgba(79,156,247,.06)}
 .alertItem:last-child{border-bottom:0}
-.alertItem .ic{flex:none; width:26px; height:26px; border-radius:8px; display:grid; place-items:center; font-size:12px; background:rgba(90,169,248,.12)}
-.alertItem .tm{color:var(--dim); font-size:10.5px; white-space:nowrap}
+.alertItem .ic{flex:none; width:30px; height:30px; border-radius:10px; display:grid; place-items:center; font-size:13px; background:rgba(94,169,251,.12)}
+.alertItem .tm{color:var(--dim); font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums}
 .alertItem .tx{flex:1; min-width:0}
-.alertItem .tx b{color:var(--txt)}
+.alertItem .tx b{color:var(--txt); font-weight:600}
 .alertItem .tx small{display:block; color:var(--txt2); font-size:10.5px; white-space:normal}
-.alertItem.red .ic{background:rgba(242,95,122,.14); color:var(--red)}
-.alertItem.green .ic{background:rgba(43,196,138,.14); color:var(--green)}
-.alertItem.orange .ic{background:rgba(245,164,91,.14); color:var(--orange)}
-.alertItem.gold .ic{background:rgba(242,193,78,.14); color:var(--gold)}
-.diagline{display:flex; justify-content:space-between; gap:8px; font-size:11.5px; padding:4px 0; border-bottom:1px solid rgba(34,51,76,.4)}
+.alertItem.red .ic{background:rgba(255,95,123,.14); color:var(--red)}
+.alertItem.green .ic{background:rgba(37,199,140,.14); color:var(--green)}
+.alertItem.orange .ic{background:rgba(255,166,87,.14); color:var(--orange)}
+.alertItem.gold .ic{background:rgba(246,196,83,.14); color:var(--gold)}
+.diagline{display:flex; justify-content:space-between; gap:8px; font-size:11.5px; padding:5px 0; border-bottom:1px solid rgba(126,156,198,.1)}
 .diagline:last-child{border-bottom:0}
-.loader{display:inline-block; width:12px; height:12px; border:2px solid var(--line); border-top-color:var(--acc); border-radius:50%; animation:sp 1s linear infinite; vertical-align:-2px}
+.loader{display:inline-block; width:13px; height:13px; border:2px solid var(--line); border-top-color:var(--acc); border-radius:50%; animation:sp .85s linear infinite; vertical-align:-2px}
+.footerNote{color:var(--dim); font-size:10.5px; text-align:center; padding:10px 4px 2px; line-height:1.9}
 @keyframes sp{to{transform:rotate(360deg)}}
-.footerNote{color:var(--dim); font-size:10.5px; text-align:center; padding:8px 4px 2px; line-height:1.8}
-@media (max-width:380px){ .hbtns button{padding:4px 6px; font-size:10px} table{font-size:11px} }
+@keyframes tabIn{from{opacity:0} to{opacity:1}}
+@keyframes cardIn{from{opacity:0; transform:translateY(10px)} to{opacity:1; transform:none}}
+@keyframes toastIn{from{opacity:0; transform:translateY(14px) scale(.98)} to{opacity:1; transform:none}}
+@keyframes sheetIn{from{opacity:0; transform:translateY(36px)} to{opacity:1; transform:none}}
+@keyframes fadeIn{from{opacity:0} to{opacity:1}}
+@keyframes pulse{0%,100%{opacity:1; transform:scale(1)} 50%{opacity:.45; transform:scale(.8)}}
+@media (max-width:380px){ .hbtns button{padding:4px 7px; font-size:10px} table{font-size:11px} }
+@media (prefers-reduced-motion:reduce){ *,*::before,*::after{animation-duration:.001ms !important; animation-iteration-count:1 !important; transition-duration:.001ms !important; scroll-behavior:auto !important} }
 </style>
 </head>
 <body>
@@ -147,17 +194,17 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <section id="tab-live" class="tab active">
     <div class="stats" id="statChips"></div>
     <div class="card">
-      <div class="ch"><h2>🔻 صف فروش در حال جمع شدن</h2><span class="muted" id="sqCount"></span></div>
+      <div class="ch"><h2>صف فروش در حال جمع شدن</h2><span class="muted" id="sqCount"></span></div>
       <p class="hint">هر سهمی که روی کف قیمت صف فروش دارد؛ اگر صف در پنجرهٔ تنظیم‌شده به‌اندازهٔ قابل توجهی آب شود، هشدار فوری ثبت می‌شود.</p>
       <div id="sqBody"></div>
     </div>
     <div class="card">
-      <div class="ch"><h2>🔺 صف خرید در حال ریختن</h2><span class="muted" id="bqCount"></span></div>
+      <div class="ch"><h2>صف خرید در حال ریختن</h2><span class="muted" id="bqCount"></span></div>
       <p class="hint">سهم‌هایی که روی سقف قیمت صف خرید دارند و صفشان سریع کم می‌شود.</p>
       <div id="bqBody"></div>
     </div>
     <div class="card">
-      <div class="ch"><h2>💰 پول حقیقی (کد حقیقی/حقوقی)</h2>
+      <div class="ch"><h2>پول حقیقی (کد حقیقی/حقوقی)</h2>
         <div class="chips" id="smartToggle" style="margin:0">
           <button data-m="in" class="on">ورود پول</button><button data-m="out">خروج پول</button>
         </div>
@@ -166,12 +213,12 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
       <div id="smartBody"></div>
     </div>
     <div class="card">
-      <div class="ch"><h2>📊 جهش حجم روزانه</h2><span class="muted" id="volCount"></span></div>
+      <div class="ch"><h2>جهش حجم روزانه</h2><span class="muted" id="volCount"></span></div>
       <p class="hint">حجم امروز تقسیم بر میانگین حجم ۳۰ روز اخیر (از تاریخچهٔ روزانهٔ TSETMC). اگر از ضریب تعیین‌شده بیشتر شود و ارزش معاملات هم به حد نصاب برسد، هشدار ثبت می‌شود.</p>
       <div id="volBody"></div>
     </div>
     <div class="card">
-      <div class="ch"><h2>🧱 معاملات بلوکی</h2><span class="muted" id="blkStatus"></span></div>
+      <div class="ch"><h2>معاملات بلوکی</h2><span class="muted" id="blkStatus"></span></div>
       <div id="blockBody"></div>
     </div>
     <p class="footerNote">این ابزار فقط تحلیل و هشدار است؛ خرید/فروش انجام نمی‌دهد و توصیهٔ سرمایه‌گذاری نیست. هر عدد فقط از TSETMC می‌آید و جای دادهٔ نبود، «—» است.</p>
@@ -180,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <!-- tops -->
   <section id="tab-tops" class="tab">
     <div class="card">
-      <div class="ch"><h2>🏆 برترین‌های بازه</h2><span class="muted" id="topsUpd"></span></div>
+      <div class="ch"><h2>برترین‌های بازه</h2><span class="muted" id="topsUpd"></span></div>
       <div class="chips" id="periodChips"></div>
       <div class="chips" id="kindChips"></div>
       <p class="hint" id="topsHint"></p>
@@ -192,7 +239,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <!-- indicators -->
   <section id="tab-ind" class="tab">
     <div class="card">
-      <div class="ch"><h2>📐 RSI و MACD</h2><span class="muted" id="indUpd"></span></div>
+      <div class="ch"><h2>RSI و MACD</h2><span class="muted" id="indUpd"></span></div>
       <div class="chips" id="tfChips">
         <button data-tf="daily" class="on">روزانه</button><button data-tf="weekly">هفتگی</button>
       </div>
@@ -205,11 +252,11 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <!-- alerts + settings -->
   <section id="tab-alerts" class="tab">
     <div class="card">
-      <div class="ch"><h2>🔔 هشدارهای ثبت‌شده</h2><button id="refreshAlerts">به‌روزرسانی</button></div>
+      <div class="ch"><h2>هشدارهای ثبت‌شده</h2><button id="refreshAlerts">به‌روزرسانی</button></div>
       <div id="alertsBody"><div class="empty"><span class="loader"></span> در حال بارگذاری…</div></div>
     </div>
     <div class="card">
-      <div class="ch"><h2>⚙️ تنظیمات هشدار</h2></div>
+      <div class="ch"><h2>تنظیمات هشدار</h2></div>
       <p class="hint">تغییرها در همین گوشی ذخیره می‌شوند و بلافاصله روی رادار زنده اثر می‌گذارند.</p>
       <div id="settingsBody"></div>
       <div style="display:flex; gap:6px; margin-top:9px; flex-wrap:wrap">
@@ -219,7 +266,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
       <p class="hint" id="prepHint" style="margin-top:8px"></p>
     </div>
     <div class="card">
-      <div class="ch"><h2>🩺 تست اتصال</h2><button id="diagBtn2">اجرای تست</button></div>
+      <div class="ch"><h2>تست اتصال</h2><button id="diagBtn2">اجرای تست</button></div>
       <p class="hint">اتصال به مسیرهای TSETMC را بررسی می‌کند. اگر موردی قرمز بود، فایل <code>radar/data/diag.txt</code> را بفرستید.</p>
       <div id="diagBody"></div>
     </div>
@@ -227,10 +274,10 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
 </main>
 
 <nav class="bottom">
-  <button data-tab="live" class="on">زنده</button>
-  <button data-tab="tops">برترین‌ها</button>
-  <button data-tab="ind">RSI/MACD</button>
-  <button data-tab="alerts">هشدارها</button>
+  <button data-tab="live" class="on"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>زنده</span></button>
+  <button data-tab="tops"><svg viewBox="0 0 24 24"><path d="M5 20v-9M12 20V5M19 20v-7M3 20h18"/></svg><span>برترین‌ها</span></button>
+  <button data-tab="ind"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 6-8"/><path d="M15 6h3v3"/></svg><span>RSI/MACD</span></button>
+  <button data-tab="alerts"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 10-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21a2 2 0 004 0"/></svg><span>هشدارها</span></button>
 </nav>
 <div id="toast" class="toast hidden"></div>
 <div id="modal" class="modal hidden">
