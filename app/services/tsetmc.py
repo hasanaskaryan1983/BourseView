@@ -261,6 +261,31 @@ def fetch_best_limits(code, timeout=15):
     return out
 
 
+def fetch_indexes(timeout=20):
+    """شاخص‌های منتخب بورس و فرابورس از CDN رسمی.
+    خروجی: list[dict(code, name, value, change, pct, high, low, t, market)]
+    فیلدها: xDrNivJIdx004 مقدار، indexChange تغییر، xVarIdxJRfV درصد."""
+    out = []
+    for sel in (1, 2):
+        try:
+            d = _get(CDN + f"/Index/GetIndexB1LastAll/SelectedIndexes/{sel}", timeout)
+        except Exception:
+            continue
+        for it in (d.get("indexB1") or []):
+            try:
+                v = _num(it.get("xDrNivJIdx004"))
+                if v <= 0:
+                    continue
+                out.append(dict(code=str(it.get("insCode") or ""),
+                    name=(it.get("lVal30") or "").strip(), value=v,
+                    change=_num(it.get("indexChange")), pct=_num(it.get("xVarIdxJRfV")),
+                    high=_num(it.get("xPhNivJIdx004")), low=_num(it.get("xPbNivJIdx004")),
+                    t=_num(it.get("hEven")), market=sel))
+            except Exception:
+                continue
+    return out
+
+
 def fetch_index_history(code, timeout=20):
     """تاریخچهٔ روزانهٔ شاخص: [(date, value), ...]"""
     try:
