@@ -54,6 +54,17 @@ WATCH_Q_ALL = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTrade
 # فقط سهام (paperTypes=1) تا حجم پاسخ کمتر شود؛ اگر کمتر از ۳۰ سهم برگشت، نسخهٔ کامل خوانده می‌شود.
 WATCH_Q_STOCK = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
                  "&withBestLimits=true&hEven=0&RefID=0&paperTypes%5B0%5D=1")
+# فهرست کامل و سبک (بدون بهترین خرید/فروش) برای دریافت نام همهٔ نمادها
+WATCH_Q_LIST = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
+                "&withBestLimits=false&hEven=0&RefID=0" +
+                "".join(f"&paperTypes%5B{i}%5D={i + 1}" for i in range(9)))
+OLD_WATCH_URLS = [
+    "https://old.tsetmc.com/tsev2/data/MarketWatchPlus.aspx?h=0",
+    "http://old.tsetmc.com/tsev2/data/MarketWatchPlus.aspx?h=0",
+]
+OLD_WATCH_COLS = ["ins_code", "isin", "l18", "l30", "heven", "pf", "pc", "pl", "tno",
+                  "tvol", "tval", "pmin", "pmax", "py", "eps", "bvol", "visitcount",
+                  "flow", "cs", "tmax", "tmin", "z", "yval", "predtran", "buyop", "cgrvalcot"]
 BLOCK_URLS = [
     CDN + "/ClosingPrice/GetTradeTop/Block/0/50",
     CDN + "/ClosingPrice/GetTradeTop/Block/1/50",
@@ -371,6 +382,43 @@ def fetch_watch():
         pass
     d = get_json(CDN + WATCH_Q_ALL, timeout=15, retries=1)
     return d.get("marketwatch") or d.get("marketWatch") or []
+
+
+def fetch_watch_list(timeout=25, retries=2):
+    """فهرست کامل نمادها از دیده‌بان CDN (سبک، برای تاریخچه)."""
+    d = get_json(CDN + WATCH_Q_LIST, timeout=timeout, retries=retries)
+    return d.get("marketwatch") or d.get("marketWatch") or []
+
+
+def fetch_watch_old():
+    """فهرست نمادها از دیده‌بان نسخهٔ قدیمی TSETMC (منبع جایگزین)."""
+    last = None
+    for url in OLD_WATCH_URLS:
+        try:
+            txt = get_text(url, timeout=20, retries=0)
+            parts = (txt or "").replace("\r", "").strip().split("@")
+            if len(parts) < 3 or not parts[2].strip():
+                continue
+            out = []
+            for r in parts[2].strip().split(";"):
+                f = r.split(",")
+                if len(f) < 14:
+                    continue
+                d = dict(zip(OLD_WATCH_COLS, f))
+                sym = (d.get("l18") or "").strip()
+                code = (d.get("ins_code") or "").strip()
+                if not code or not sym:
+                    continue
+                out.append({"insCode": code, "lVal18AFC": sym,
+                            "lVal30": (d.get("l30") or sym).strip(),
+                            "insID": (d.get("isin") or "").strip()})
+            if len(out) >= 30:
+                return out
+        except Exception as e:
+            last = e
+    if last is not None:
+        raise last
+    return []
 
 
 def parse_ct_all(d):
@@ -787,18 +835,24 @@ def prefetch_worker(force=False):
                          "complete": False, "day": today, "msg": "دریافت فهرست نمادها...",
                          "started": started, "finished": None})
         fetch_err = ""
+        items = []
         try:
-            items = fetch_watch()
+            items = fetch_watch_list()
         except Exception as e:
-            items = []
             fetch_err = type(e).__name__
         univ = universe_from_items(items)
+        if not univ:
+            try:
+                univ = universe_from_items(fetch_watch_old())
+            except Exception as e:
+                fetch_err = fetch_err or type(e).__name__
         if not univ:
             univ = [(c, s, n) for c, (s, n) in UNIVERSE.items()]
         if not univ:
             with LOCK:
                 PREP.update({"status": "error", "done": 0, "total": 0, "complete": False, "day": today,
-                             "msg": "فهرست نمادها خالی بود" + (f" (خطا: {fetch_err})" if fetch_err else ""),
+                             "msg": "فهرست نمادها خالی بود" + (f" (خطا: {fetch_err})" if fetch_err else "") +
+                                    " — تلاش مجدد خودکار تا ۲ دقیقه",
                              "finished": time.time()})
             kv_set("prep", dict(PREP))
             return
@@ -873,7 +927,7 @@ def prefetch_worker(force=False):
             msg = "آماده" if complete else f"{ok_h} از {total} نماد تاریخچه دارند"
         else:
             status = "error"
-            msg = "هیچ تاریخی دریافت نشد" + (f" — خطا: {first_err[0]}" if first_err[0] else " — پاسخ خالی بود")
+            msg = "هیچ تاریخی دریافت نشد" + (f" — خطا: {first_err[0]}" if first_err[0] else " — پاسخ خالی بود") + " — تلاش مجدد خودکار تا ۲ دقیقه"
         with LOCK:
             PREP.update({"status": status, "complete": complete, "done": done, "total": total,
                          "ok_hist": ok_h, "ok_ct": ok_c, "err_hist": err_h, "err_ct": err_c,
@@ -922,8 +976,9 @@ def maybe_start_prefetch(force=False, auto=False):
                     PREP.update(prev)
             return
         # اگر تلاش قبلی ناقص/ناموفق بود، فقط خودکار و هر ۱۵ دقیقه یک بار دوباره تلاش کن
+        wait_s = 90 if prev.get("status") == "error" else 900
         if auto and prev.get("status") in ("done", "error") and \
-                time.time() - (prev.get("finished") or 0) < 900:
+                time.time() - (prev.get("finished") or 0) < wait_s:
             with LOCK:
                 if PREP.get("status") in ("idle", "error"):
                     PREP.update(prev)
