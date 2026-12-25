@@ -56,6 +56,17 @@ code{font-size:10.5px; background:rgba(8,14,25,.7); border:1px solid var(--line)
 .pill.closed{color:var(--txt2)}
 .pill.demo{color:var(--orange); border-color:rgba(255,166,87,.5); background:rgba(255,166,87,.1)}
 .pill.warn{color:var(--orange); border-color:rgba(255,166,87,.4)}
+.prepstrip{display:flex; align-items:center; gap:8px; padding:6px 12px 0; font-size:11px; color:var(--txt2)}
+.prepstrip .pdot{flex:none; width:6px; height:6px; border-radius:50%; background:var(--txt2)}
+.prepstrip .ptxt{flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.prepstrip .pbar{flex:none; width:76px; height:4px; border-radius:99px; background:rgba(126,156,198,.16); overflow:hidden}
+.prepstrip .pbar i{display:block; height:100%; width:0; border-radius:99px; background:linear-gradient(90deg,var(--acc),var(--acc2)); transition:width .45s var(--ease)}
+.prepstrip.running{color:var(--orange)}
+.prepstrip.running .pdot{background:var(--orange); box-shadow:0 0 8px var(--orange); animation:pulse 1.2s ease-in-out infinite}
+.prepstrip.done{color:#7df0d8}
+.prepstrip.done .pdot{background:var(--green); box-shadow:0 0 8px var(--green)}
+.prepstrip.error{color:var(--red)}
+.prepstrip.error .pdot{background:var(--red)}
 main{max-width:820px; margin:0 auto; padding:8px 11px 10px}
 .tab{display:none}
 .tab.active{display:block; animation:tabIn .28s var(--ease)}
@@ -187,6 +198,11 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
+</div>
+<div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
+  <span class="pdot"></span>
+  <span class="ptxt" id="prepStripText">دریافت تاریخچه: —</span>
+  <span class="pbar"><i id="prepStripFill"></i></span>
 </div>
 
 <main>
@@ -563,6 +579,27 @@ function renderHeader() {
   else if (prep.status === "error") ptxt += "خطا — " + (prep.msg || "");
   else ptxt += "شروع نشده";
   $("#prepBadge").textContent = ptxt;
+  const ps = $("#prepStrip");
+  const pst = $("#prepStripText");
+  const pfill = $("#prepStripFill");
+  const ptotal = Number(prep.total || 0), pdone = Number(prep.done || 0);
+  ps.classList.toggle("hidden", !!live.demo);
+  if (prep.status === "running") {
+    pst.textContent = ptotal > 0
+      ? ("دریافت تاریخچه: " + faNum(pdone) + " از " + faNum(ptotal) + " نماد — در جریان است…")
+      : "دریافت تاریخچه: در حال گرفتن فهرست نمادها…";
+    pfill.style.width = (ptotal > 0 ? Math.min(100, Math.round(pdone * 100 / ptotal)) : 0) + "%";
+  } else if (prep.status === "done") {
+    pst.textContent = "دریافت تاریخچه: " + faNum(ptotal) + " از " + faNum(ptotal) + " نماد — تمام شد";
+    pfill.style.width = "100%";
+  } else if (prep.status === "error") {
+    pst.textContent = "دریافت تاریخچه ناموفق بود" + (prep.msg ? " — " + prep.msg : "");
+    pfill.style.width = (ptotal > 0 ? Math.min(100, Math.round(pdone * 100 / ptotal)) : 0) + "%";
+  } else {
+    pst.textContent = "دریافت تاریخچه: هنوز شروع نشده";
+    pfill.style.width = "0%";
+  }
+  ps.className = "prepstrip" + (live.demo ? " hidden" : "") + (prep.status === "running" ? " running" : prep.status === "done" ? " done" : prep.status === "error" ? " error" : "");
   const cb = $("#connBadge");
   const err = (live.status || "").startsWith("خطای اتصال") || (live.status || "").startsWith("دیده‌بان رسید ولی");
   cb.classList.toggle("hidden", !err);
