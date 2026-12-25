@@ -124,6 +124,7 @@ COOL = {}           # (code, kind) -> ts
 VOL_ALERTED = set() # (day_even, code)
 FLOW_ALERTED_DAY = set()
 UNIVERSE = {}       # code -> (sym, name)
+PREP_VER = "v2"      # تغییر ساختار ردیف تاریخچه (افزودن قیمت مرجع) → دریافت دوباره
 PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0,
         "day": "", "msg": "", "started": None, "finished": None}
 PREP_RUNNING = [False]
@@ -352,7 +353,8 @@ def parse_watch(items, ct_map=None):
             bi = num(c.get("bi_v")); si = num(c.get("si_v"))
             bn = num(c.get("bn_v")); sn = num(c.get("sn_v"))
             net_i_vol = bi - si
-            net_i_val = net_i_vol * last
+            avg_p = (val / vol) if (vol > 0 and val > 0) else 0.0
+            net_i_val = net_i_vol * (avg_p or last)
             out.append({
                 "code": code, "sym": sym, "name": str(it.get("lVal30") or sym).strip(),
                 "last": last, "close": close, "yest": yest, "pmax": pmax, "pmin": pmin,
@@ -475,7 +477,8 @@ def _dedup_rows(rows, days):
 
 
 def _rows_from_old_hist(txt, days):
-    """پارس CSV منبع قدیمی TSETMC: date@pmax@pmin@close@...@value@volume@trades"""
+    """پارس CSV منبع قدیمی TSETMC: date@pmax@pmin@close@...@value@volume@trades
+    ستون ۷ (index 6) قیمت مرجع دیروز (py) است — برای تعدیل افزایش سرمایه."""
     rows = []
     for row in (txt or "").replace("\r", "").split(";"):
         f = row.split("@" if "@" in row else ",")
@@ -488,8 +491,9 @@ def _rows_from_old_hist(txt, days):
         c = num(f[3])
         val = num(f[7])
         v = num(f[8]) if len(f) > 8 else 0
+        y = num(f[6]) if len(f) > 6 else 0
         if d > 19000000 and c > 0:
-            rows.append([d, c, v, val])
+            rows.append([d, c, v, val, y])
     return _dedup_rows(rows, days)
 
 
@@ -505,8 +509,9 @@ def fetch_hist(code, days=520):
                 c = num(it.get("pClosing")) or num(it.get("pDrCotVal"))
                 v = num(it.get("qTotTran5J"))
                 val = num(it.get("qTotCap"))
+                y = num(it.get("priceYesterday"))
                 if d > 19000000 and c > 0:
-                    rows.append([d, c, v, val])
+                    rows.append([d, c, v, val, y])
             except Exception:
                 continue
         rows = _dedup_rows(rows, days)
@@ -821,8 +826,9 @@ def prefetch_worker(force=False):
     started = time.time()
     try:
         today = day_str()
+        hv = today + "|" + PREP_VER
         prev = kv_get("prep", {}) or {}
-        if not force and prev.get("day") == today:
+        if not force and prev.get("day") == today and prev.get("ver") == PREP_VER:
             pc = prev.get("complete")
             if pc is None:
                 pc = prev.get("status") == "done"
@@ -832,7 +838,7 @@ def prefetch_worker(force=False):
                 return
         with LOCK:
             PREP.update({"status": "running", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0,
-                         "complete": False, "day": today, "msg": "دریافت فهرست نمادها...",
+                         "complete": False, "day": today, "ver": PREP_VER, "msg": "دریافت فهرست نمادها...",
                          "started": started, "finished": None})
         fetch_err = ""
         items = []
@@ -851,6 +857,7 @@ def prefetch_worker(force=False):
         if not univ:
             with LOCK:
                 PREP.update({"status": "error", "done": 0, "total": 0, "complete": False, "day": today,
+                             "ver": PREP_VER,
                              "msg": "فهرست نمادها خالی بود" + (f" (خطا: {fetch_err})" if fetch_err else "") +
                                     " — تلاش مجدد خودکار تا ۲ دقیقه",
                              "finished": time.time()})
@@ -871,7 +878,7 @@ def prefetch_worker(force=False):
         def work(t):
             code, sym, name = t
             have = existing.get(code, {})
-            h = have.get("hist") == today
+            h = have.get("hist") == hv
             c = have.get("ct") == today
             hrows = crows = None
             he = ce = None
@@ -896,7 +903,7 @@ def prefetch_worker(force=False):
                         if hrows:
                             con.execute("INSERT INTO hist(code,sym,name,updated,rows) VALUES(?,?,?,?,?) "
                                         "ON CONFLICT(code) DO UPDATE SET sym=excluded.sym,name=excluded.name,updated=excluded.updated,rows=excluded.rows",
-                                        (code, sym, name, today, json.dumps(hrows)))
+                                        (code, sym, name, hv, json.dumps(hrows)))
                         if crows:
                             con.execute("INSERT INTO cthist(code,sym,name,updated,rows) VALUES(?,?,?,?,?) "
                                         "ON CONFLICT(code) DO UPDATE SET sym=excluded.sym,name=excluded.name,updated=excluded.updated,rows=excluded.rows",
@@ -931,7 +938,8 @@ def prefetch_worker(force=False):
         with LOCK:
             PREP.update({"status": status, "complete": complete, "done": done, "total": total,
                          "ok_hist": ok_h, "ok_ct": ok_c, "err_hist": err_h, "err_ct": err_c,
-                         "day": today, "msg": msg, "started": started, "finished": time.time()})
+                         "day": today, "ver": PREP_VER, "msg": msg,
+                         "started": started, "finished": time.time()})
             TOPS_CACHE.clear()
             AVG_CACHE["day"] = ""
         kv_set("prep", dict(PREP))
@@ -966,7 +974,8 @@ def maybe_start_prefetch(force=False, auto=False):
         return
     today = day_str()
     prev = kv_get("prep", {}) or {}
-    if not force and prev.get("day") == today:
+    fresh = prev.get("day") == today and prev.get("ver") == PREP_VER
+    if not force and fresh:
         pc = prev.get("complete")
         if pc is None:
             pc = prev.get("status") == "done"
@@ -977,7 +986,7 @@ def maybe_start_prefetch(force=False, auto=False):
             return
         # اگر تلاش قبلی ناقص/ناموفق بود، فقط خودکار و هر ۱۵ دقیقه یک بار دوباره تلاش کن
         wait_s = 90 if prev.get("status") == "error" else 900
-        if auto and prev.get("status") in ("done", "error") and \
+        if auto and fresh and prev.get("status") in ("done", "error") and \
                 time.time() - (prev.get("finished") or 0) < wait_s:
             with LOCK:
                 if PREP.get("status") in ("idle", "error"):
@@ -998,8 +1007,8 @@ def process_snapshot(rows, ct_map, blocks=None):
             bi, si = num(c.get("bi_v")), num(c.get("si_v"))
             r.update(bi_v=bi, si_v=si, bn_v=num(c.get("bn_v")), sn_v=num(c.get("sn_v")),
                      net_i_vol=bi - si,
-                     net_i_val=(bi - si) * r["last"],
-                     net_i_hamt=round((bi - si) * r["last"] / HAMT, 4),
+                     net_i_val=(bi - si) * ((r["val"] / r["vol"]) if (r["vol"] > 0 and r["val"] > 0) else r["last"]),
+                     net_i_hamt=round((bi - si) * ((r["val"] / r["vol"]) if (r["vol"] > 0 and r["val"] > 0) else r["last"]) / HAMT, 4),
                      ratio_i=round(bi / (bi + si), 3) if (bi + si) > 0 else None, ct=True)
     # آستانه حجم از تاریخچه
     avgs = get_avg30()
@@ -1117,6 +1126,7 @@ def process_snapshot(rows, ct_map, blocks=None):
             "close": r["close"], "yest": r["yest"], "d": r["d"], "dc": r["dc"],
             "vol": r["vol"], "val": r["val"], "dEven": r["dEven"],
             "net_i_hamt": net_h, "net_i_val": r["net_i_val"], "net_i_vol": r["net_i_vol"],
+            "yest": r.get("yest", 0),
             "ratio_i": r["ratio_i"], "ct": r["ct"], "pmin": r["pmin"], "pmax": r["pmax"],
             "queue": q, "qvol": qv, "qprice": r["qprice"],
             "bid_p": r["bid_p"], "bid_q": r["bid_q"], "ask_p": r["ask_p"], "ask_q": r["ask_q"],
@@ -1363,10 +1373,12 @@ def merged_series():
         price = num(d.get("price"))
         vol = num(d.get("vol"))
         val = num(d.get("val"))
+        yest = num(d.get("yest"))
         if price > 0 and (not rows or rows[-1][0] < de):
-            rows.append([de, price, vol, val])
+            rows.append([de, price, vol, val, yest])
         elif rows and rows[-1][0] == de and vol > 0:
-            rows[-1] = [de, price or rows[-1][1], max(vol, num(rows[-1][2])), max(val, num(rows[-1][3]))]
+            rows[-1] = [de, price or rows[-1][1], max(vol, num(rows[-1][2])), max(val, num(rows[-1][3])),
+                        yest or (num(rows[-1][4]) if len(rows[-1]) > 4 else 0)]
         if d.get("ct") and d.get("net_i_val") is not None:
             crows = cth.setdefault(code, [])
             net_val = num(d.get("net_i_val"))
@@ -1375,6 +1387,43 @@ def merged_series():
             elif crows[-1][0] == de:
                 crows[-1] = [de, net_val, num(d.get("net_i_vol"))]
     return hist, cth, names
+
+
+def adj_closes(rows):
+    """قیمت‌های پایانی تعدیل‌شده بر پایهٔ قیمت مرجع هر روز (priceYesterday).
+    در روز افزایش سرمایه/مجمع، قیمت مرجع تعدیل‌شده است؛ پس زنجیرهٔ نسبت‌ها
+    بازده واقعی را می‌دهد. آخرین مقدار برابر آخرین قیمت واقعی است."""
+    out = []
+    lvl = None
+    prev_c = None
+    for r in rows:
+        c = num(r[1])
+        if c <= 0:
+            out.append(lvl if lvl is not None else 0.0)
+            continue
+        y = num(r[4]) if len(r) > 4 else 0.0
+        if y <= 0:
+            y = prev_c if prev_c else c
+        lvl = c if lvl is None else lvl * (c / y)
+        out.append(lvl)
+        prev_c = c
+    last_real = 0.0
+    for r in reversed(rows):
+        if num(r[1]) > 0:
+            last_real = num(r[1])
+            break
+    if out and last_real > 0 and out[-1] > 0:
+        k = last_real / out[-1]
+        out = [v * k for v in out]
+    return out
+
+
+def pct_return(closes, n):
+    """بازده ٪ روی سری تعدیل‌شده در n روز کاری اخیر."""
+    if len(closes) <= n or closes[-1] <= 0 or closes[-1 - n] <= 0:
+        return None
+    r = (closes[-1] / closes[-1 - n] - 1) * 100
+    return r if abs(r) <= 5000 else None
 
 
 def tops_for(n):
@@ -1390,11 +1439,7 @@ def tops_for(n):
             last = rows[-1]
             sum_vol = sum(num(r[2]) for r in rows[-n:])
             sum_val = sum(num(r[3]) for r in rows[-n:])
-            ret = None
-            if len(rows) > n and num(rows[-1 - n][1]) > 0:
-                ret = (num(last[1]) / num(rows[-1 - n][1]) - 1) * 100
-                if abs(ret) > 5000:
-                    ret = None
+            ret = pct_return(adj_closes(rows), n)
             sym, name = names.get(code, (code, code))
             if code not in hist:
                 continue
@@ -1510,15 +1555,15 @@ def ind_record(closes, price):
 
 
 def weekly_closes(rows):
+    cl = adj_closes(rows)
     out = []
     last_key = None
-    for r in rows:
+    for r, c in zip(rows, cl):
         try:
+            if num(r[1]) <= 0 or c <= 0:
+                continue
             dt = datetime.strptime(str(int(r[0])), "%Y%m%d").date()
             key = dt.isocalendar()[:2]
-            c = num(r[1])
-            if c <= 0:
-                continue
             if key != last_key:
                 out.append(c); last_key = key
             else:
@@ -1534,7 +1579,7 @@ def indicators_all():
     for code, rows in hist.items():
         if not rows or len(rows) < 20:
             continue
-        closes = [num(r[1]) for r in rows if num(r[1]) > 0]
+        closes = [c for c in adj_closes(rows) if c > 0]
         if len(closes) < 20:
             continue
         sym, name = names.get(code, (code, code))
@@ -1566,15 +1611,15 @@ def symbol_detail(code):
             if s.get("code") == code:
                 srow = s; break
     sym, name = names.get(code, (d.get("sym", ""), d.get("name", "")))
-    closes = [num(r[1]) for r in rows if num(r[1]) > 0]
+    acl = adj_closes(rows)
+    closes = [c for c in acl if c > 0]
     price = num(d.get("price")) or (closes[-1] if closes else 0)
     ind_d = ind_record(closes, price) if len(closes) >= 20 else None
     wc = weekly_closes(rows)
     ind_w = ind_record(wc, price) if len(wc) >= 15 else None
     def ret(days):
-        if len(rows) > days and num(rows[-1 - days][1]) > 0:
-            return round((num(rows[-1][1]) / num(rows[-1 - days][1]) - 1) * 100, 2)
-        return None
+        r = pct_return(acl, days)
+        return round(r, 2) if r is not None else None
     net_today = None
     with LOCK:
         dd = (STATE.get("day") or {}).get(code)
