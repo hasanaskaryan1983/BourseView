@@ -72,8 +72,11 @@ BLOCK_URLS = [
     "https://old.tsetmc.com/tsev2/data/BlockTransactions.aspx",
     "https://old.tsetmc.com/tsev2/excel/BlockTransactions.aspx?d=0",
 ]
-PERIODS = [("1d", 1), ("1w", 5), ("2w", 10), ("3w", 15), ("1m", 21),
-           ("2m", 42), ("3m", 63), ("6m", 126), ("1y", 252)]
+# بازه‌ها بر حسب روز تقویمی هستند (۱ روز = یک روز کاری قبل) تا با نمودارهای مرجع هم‌خوان باشند؛
+# برای سهم‌های متوقف/کم‌معامله، شمردن «تعداد ردیف» بازه را اشتباه طولانی می‌کرد.
+PERIODS = [("1d", 1), ("1w", 7), ("2w", 14), ("3w", 21), ("1m", 30),
+           ("2m", 60), ("3m", 90), ("6m", 180), ("1y", 365)]
+PERIOD_RET = {"1w": 7, "2w": 14, "1m": 30, "3m": 90, "6m": 180, "1y": 365}
 DEFAULTS = {
     "alert_queue": True,
     "alert_smart": True,
@@ -124,9 +127,9 @@ COOL = {}           # (code, kind) -> ts
 VOL_ALERTED = set() # (day_even, code)
 FLOW_ALERTED_DAY = set()
 UNIVERSE = {}       # code -> (sym, name)
-PREP_VER = "v3"      # ردیف تاریخچه ۷ ستونه (مرجع + سقف/کف) و فهرست کامل‌تر سهم‌ها → دریافت دوباره
+PREP_VER = "v4"      # رویدادهای رسمی تعدیل (افزایش سرمایه/سود نقدی) + فهرست کامل سهم‌ها → دریافت دوباره
 STOCK_ISIN_PREFIXES = ("IRO1", "IRO3", "IRO5", "IRO7")  # بورس، فرابورس، نوآفرین، بازار پایه
-PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0,
+PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0, "ok_adj": 0,
         "day": "", "msg": "", "started": None, "finished": None}
 PREP_RUNNING = [False]
 AVG_CACHE = {"day": "", "avg": {}}
@@ -189,6 +192,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE IF NOT EXISTS hist(code TEXT PRIMARY KEY, sym TEXT, name TEXT, updated TEXT, rows TEXT);
         CREATE TABLE IF NOT EXISTS cthist(code TEXT PRIMARY KEY, sym TEXT, name TEXT, updated TEXT, rows TEXT);
+        CREATE TABLE IF NOT EXISTS adjust(code TEXT PRIMARY KEY, updated TEXT, events TEXT);
         CREATE TABLE IF NOT EXISTS day(code TEXT PRIMARY KEY, dEven INTEGER, data TEXT);
         CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, day INTEGER,
             kind TEXT, sym TEXT, name TEXT, code TEXT, msg TEXT, data TEXT);
@@ -561,6 +565,67 @@ def fetch_ct_hist(code):
     return rows[-520:]
 
 
+def fetch_adjust_events(code):
+    """رویدادهای رسمی تعدیل قیمت: سود نقدی (GetPriceAdjustList) + افزایش سرمایه (GetInstrumentShareChange).
+    خروجی: [[dEven, ratio], ...] مرتب؛ ratio ضریبی است که قیمت‌های پیش از رویداد را تعدیل می‌کند.
+    اگر هر دو مسیر خطا بدهند، استثنا برمی‌گردد تا دادهٔ قبلی در پایگاه‌داده پاک نشود."""
+    cash = {}
+    splits = {}
+    err = None
+    ok_any = False
+    try:
+        rl_wait(0.1)
+        j = get_json(f"{CDN}/ClosingPrice/GetPriceAdjustList/{code}", timeout=12, retries=0)
+        ok_any = True
+        for a in (j.get("priceAdjust") or []):
+            try:
+                d = int(num(a.get("dEven")))
+                adj = num(a.get("pClosing"))
+                raw = num(a.get("pClosingNotAdjusted"))
+                if d > 19000000 and adj > 0 and raw > 0:
+                    ratio = adj / raw
+                    if 0.01 < ratio < 100:
+                        cash[d] = cash.get(d, 1.0) * ratio
+            except Exception:
+                continue
+    except Exception as e:
+        err = e
+    try:
+        rl_wait(0.1)
+        j = get_json(f"{CDN}/Instrument/GetInstrumentShareChange/{code}", timeout=12, retries=0)
+        ok_any = True
+        cash_dates = sorted(cash)
+        seen = set()
+        for s in (j.get("instrumentShareChange") or []):
+            try:
+                d = int(num(s.get("dEven")))
+                old = num(s.get("numberOfShareOld"))
+                new = num(s.get("numberOfShareNew"))
+                if d <= 19000000 or old <= 0 or new <= 0 or abs(new - old) < 1e-9:
+                    continue
+                key = (d, old, new)
+                if key in seen:
+                    continue
+                seen.add(key)
+                # اگر همین رویداد در قیمت تعدیل‌شدهٔ TSETMC هست، دوباره اعمال نشود
+                if any(abs(d - t) <= 7 for t in cash_dates):
+                    continue
+                ratio = old / new
+                if 0.01 < ratio < 100:
+                    splits[d] = splits.get(d, 1.0) * ratio
+            except Exception:
+                continue
+    except Exception as e:
+        if err is None:
+            err = e
+    if not ok_any:
+        raise err or RuntimeError("adjust fetch failed")
+    total = dict(cash)
+    for d, r in splits.items():
+        total[d] = total.get(d, 1.0) * r
+    return sorted([d, round(r, 8)] for d, r in total.items() if 0.01 < r < 100)
+
+
 def fetch_blocks(timeout=6):
     """تلاش برای خواندن معاملات بلوکی از منابع شناخته‌شده؛ اگر هیچ‌کدام پاسخ نداد صادقانه «ناموجود» برمی‌گردد."""
     errors = []
@@ -844,7 +909,7 @@ def prefetch_worker(force=False):
                     PREP.update(prev)
                 return
         with LOCK:
-            PREP.update({"status": "running", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0,
+            PREP.update({"status": "running", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0, "ok_adj": 0,
                          "complete": False, "day": today, "ver": PREP_VER, "msg": "دریافت فهرست نمادها...",
                          "started": started, "finished": None})
         fetch_err = ""
@@ -873,13 +938,17 @@ def prefetch_worker(force=False):
         with LOCK:
             PREP["total"] = len(univ)
             PREP["msg"] = f"دریافت تاریخچه ۰ از {len(univ)}"
+            UNIVERSE.clear()
+            UNIVERSE.update({c: (s, n) for c, s, n in univ})
         existing = {}
         with db() as con:
             for code, sym, name, upd in con.execute("SELECT code,sym,name,updated FROM hist"):
                 existing.setdefault(code, {})["hist"] = upd
             for code, sym, name, upd in con.execute("SELECT code,sym,name,updated FROM cthist"):
                 existing.setdefault(code, {})["ct"] = upd
-        done = ok_h = ok_c = err_h = err_c = 0
+            for code, upd in con.execute("SELECT code,updated FROM adjust"):
+                existing.setdefault(code, {})["adj"] = upd
+        done = ok_h = ok_c = ok_a = err_h = err_c = err_a = 0
         first_err = [""]
 
         def work(t):
@@ -887,8 +956,10 @@ def prefetch_worker(force=False):
             have = existing.get(code, {})
             h = have.get("hist") == hv
             c = have.get("ct") == today
+            a = have.get("adj") == hv
             hrows = crows = None
-            he = ce = None
+            aev = None
+            he = ce = ae = None
             if not h:
                 try:
                     rl_wait(0.1)
@@ -901,10 +972,15 @@ def prefetch_worker(force=False):
                     crows = fetch_ct_hist(code)
                 except Exception as e:
                     ce = f"{type(e).__name__}: {str(e)[:80]}"
-            return code, sym, name, h, c, hrows, crows, he, ce
+            if not a:
+                try:
+                    aev = fetch_adjust_events(code)
+                except Exception as e:
+                    ae = f"{type(e).__name__}: {str(e)[:80]}"
+            return code, sym, name, h, c, a, hrows, crows, aev, he, ce, ae
 
         with ThreadPoolExecutor(max_workers=5) as ex:
-            for code, sym, name, h, c, hrows, crows, he, ce in ex.map(work, univ):
+            for code, sym, name, h, c, a, hrows, crows, aev, he, ce, ae in ex.map(work, univ):
                 try:
                     with db() as con:
                         if hrows:
@@ -915,6 +991,10 @@ def prefetch_worker(force=False):
                             con.execute("INSERT INTO cthist(code,sym,name,updated,rows) VALUES(?,?,?,?,?) "
                                         "ON CONFLICT(code) DO UPDATE SET sym=excluded.sym,name=excluded.name,updated=excluded.updated,rows=excluded.rows",
                                         (code, sym, name, today, json.dumps(crows)))
+                        if aev is not None:
+                            con.execute("INSERT INTO adjust(code,updated,events) VALUES(?,?,?) "
+                                        "ON CONFLICT(code) DO UPDATE SET updated=excluded.updated,events=excluded.events",
+                                        (code, hv, json.dumps(aev)))
                 except Exception:
                     pass
                 if h or hrows:
@@ -929,10 +1009,14 @@ def prefetch_worker(force=False):
                     err_c += 1
                     if not first_err[0]:
                         first_err[0] = ce
+                if a or aev is not None:
+                    ok_a += 1
+                elif ae:
+                    err_a += 1
                 done += 1
                 if done % 5 == 0 or done == len(univ):
                     with LOCK:
-                        PREP.update({"done": done, "ok_hist": ok_h, "ok_ct": ok_c,
+                        PREP.update({"done": done, "ok_hist": ok_h, "ok_ct": ok_c, "ok_adj": ok_a,
                                      "msg": f"تاریخچه {done} از {len(univ)} نماد"})
         total = len(univ)
         complete = ok_h >= max(1, int(math.ceil(total * 0.95)))
@@ -944,7 +1028,8 @@ def prefetch_worker(force=False):
             msg = "هیچ تاریخی دریافت نشد" + (f" — خطا: {first_err[0]}" if first_err[0] else " — پاسخ خالی بود") + " — تلاش مجدد خودکار تا ۲ دقیقه"
         with LOCK:
             PREP.update({"status": status, "complete": complete, "done": done, "total": total,
-                         "ok_hist": ok_h, "ok_ct": ok_c, "err_hist": err_h, "err_ct": err_c,
+                         "ok_hist": ok_h, "ok_ct": ok_c, "ok_adj": ok_a,
+                         "err_hist": err_h, "err_ct": err_c, "err_adj": err_a,
                          "day": today, "ver": PREP_VER, "msg": msg,
                          "started": started, "finished": time.time()})
             TOPS_CACHE.clear()
@@ -1382,6 +1467,20 @@ def load_ct_all():
     return out, names
 
 
+def load_adj_all():
+    out = {}
+    try:
+        with db() as con:
+            for code, ev in con.execute("SELECT code,events FROM adjust"):
+                try:
+                    out[code] = json.loads(ev)
+                except Exception:
+                    out[code] = []
+    except Exception:
+        pass
+    return out
+
+
 def get_avg30():
     """میانگین حجم ۳۰ روز اخیر هر نماد (بدون روز جاری) از کش."""
     de = day_even()
@@ -1442,32 +1541,54 @@ def merged_series():
             if not live_ct:
                 continue
             net_val = num(d.get("net_i_val"))
-            if not crows or crows[-1][0] < de:
+            if not crows or int(num(crows[-1][0])) < de:
                 crows.append([de, net_val, num(d.get("net_i_vol"))])
-            elif crows[-1][0] == de:
-                crows[-1] = [de, net_val, num(d.get("net_i_vol"))]
+            # اگر ردیف رسمی امروز از تاریخچهٔ ClientType در پایگاه‌داده هست، آن را با تقریب زنده بازنویسی نکن
     return hist, cth, names
 
 
-def adj_bars(rows):
+def adj_bars(rows, events=None):
     """کندل‌های تعدیل‌شده: [تاریخ، پایانی، سقف، کف، حجم، ارزش].
-    زنجیرهٔ priceYesterday هر روز: در روز افزایش سرمایه/مجمع قیمت مرجع تعدیل‌شده است.
+    تعدیل با رویدادهای رسمی TSETMC (افزایش سرمایه/سود نقدی) روی هر گام انجام می‌شود؛
+    اگر رویدادی در فهرست رسمی نبود و TSETMC قیمت مرجع priceYesterday را تعدیل کرده بود، همان نسبت به کار می‌رود.
     آخرین کندل به آخرین قیمت واقعی نرمال می‌شود."""
+    ev_map = {}
+    for e in events or []:
+        try:
+            de = int(num(e[0]))
+            rr = num(e[1])
+            if de > 19000000 and 0.01 < rr < 100:
+                ev_map[de] = ev_map.get(de, 1.0) * rr
+        except Exception:
+            continue
+    ev_dates = sorted(ev_map)
     out = []
     lvl = None
     prev_c = None
+    prev_d = None
     for r in rows:
-        c = num(r[1])
-        if c <= 0:
+        try:
+            d = int(num(r[0]))
+            c = num(r[1])
+        except Exception:
+            continue
+        if d <= 0 or c <= 0:
             continue
         y = num(r[4]) if len(r) > 4 else 0.0
-        if y <= 0:
-            y = prev_c if prev_c else c
-        if prev_c and prev_c > 0:
-            ratio = y / prev_c
-            if ratio < 0.02 or ratio > 25:   # دادهٔ نامعتبر → بدون تعدیل
-                y = prev_c
-        lvl = c if lvl is None else lvl * (c / y)
+        if lvl is None:
+            lvl = c
+        else:
+            F = 1.0
+            if prev_d is not None:
+                for ed in ev_dates:
+                    if prev_d < ed <= d:
+                        F *= ev_map[ed]
+            if abs(F - 1.0) < 1e-9 and y > 0 and prev_c > 0:
+                yr = y / prev_c
+                if 0.02 <= yr <= 25 and abs(yr - 1.0) > 0.001:
+                    F = yr
+            if prev_c > 0 and F > 0:
+                lvl *= (c / prev_c) / F
         hi = num(r[5]) if len(r) > 5 else 0.0
         lo = num(r[6]) if len(r) > 6 else 0.0
         hi = hi if hi > 0 else c
@@ -1475,8 +1596,9 @@ def adj_bars(rows):
         hi = max(hi, c)
         lo = min(lo, c)
         sc = lvl / c
-        out.append([int(num(r[0])), lvl, hi * sc, lo * sc, num(r[2]), num(r[3])])
+        out.append([d, lvl, hi * sc, lo * sc, num(r[2]), num(r[3])])
         prev_c = c
+        prev_d = d
     last_real = 0.0
     for r in reversed(rows):
         if num(r[1]) > 0:
@@ -1489,35 +1611,72 @@ def adj_bars(rows):
     return out
 
 
-def adj_closes(rows):
-    return [b[1] for b in adj_bars(rows)]
+def adj_closes(rows, events=None):
+    return [b[1] for b in adj_bars(rows, events)]
 
 
-def pct_return(closes, n):
-    """بازده ٪ روی سری تعدیل‌شده در n روز کاری اخیر."""
-    if len(closes) <= n or closes[-1] <= 0 or closes[-1 - n] <= 0:
+def _date_minus(de, days):
+    try:
+        dt = datetime.strptime(str(int(de)), "%Y%m%d").date() - timedelta(days=int(days))
+        return int(dt.strftime("%Y%m%d"))
+    except Exception:
         return None
-    r = (closes[-1] / closes[-1 - n] - 1) * 100
+
+
+def pct_return_bars(bars, days):
+    """بازده ٪ در بازهٔ days روز تقویمی (days<=1 یعنی یک روز کاری قبل)."""
+    if len(bars) < 2:
+        return None
+    if days <= 1:
+        base = bars[-2]
+    else:
+        target = _date_minus(bars[-1][0], days)
+        if target is None:
+            return None
+        base = None
+        for b in bars:
+            if int(num(b[0])) <= target:
+                base = b
+            else:
+                break
+        if base is None:
+            return None
+    if base[1] <= 0 or bars[-1][1] <= 0:
+        return None
+    r = (bars[-1][1] / base[1] - 1) * 100
     return r if abs(r) <= 20000 else None
+
+
+def window_slice(bars, days):
+    """ردیف‌های درون بازهٔ days روز تقویمی منتهی به آخرین ردیف."""
+    if not bars:
+        return []
+    if days <= 1:
+        return bars[-1:]
+    target = _date_minus(bars[-1][0], days)
+    if target is None:
+        return []
+    return [b for b in bars if int(num(b[0])) > target]
 
 
 def tops_for(n):
     hist, cth, names = merged_series()
+    adjs = load_adj_all()
     out = {"volume": [], "inflow": [], "outflow": [], "gainers": [], "losers": []}
     for code, rows in hist.items():
         try:
             if not rows:
                 continue
             rows = rows[-520:]
-            if len(rows) < n:
+            bars = adj_bars(rows, adjs.get(code))
+            if not bars:
                 continue
+            ret = pct_return_bars(bars, n)
+            win = window_slice(bars, n)
+            sum_vol = sum(b[4] for b in win)
+            sum_val = sum(b[5] for b in win)
             last = rows[-1]
-            sum_vol = sum(num(r[2]) for r in rows[-n:])
-            sum_val = sum(num(r[3]) for r in rows[-n:])
-            ret = pct_return(adj_closes(rows), n)
             sym, name = names.get(code, (code, code))
-            if code not in hist:
-                continue
             out["volume"].append({"code": code, "sym": sym, "name": name,
                                   "vol_m": round(sum_vol / 1e6, 1), "val_hamt": round(sum_val / HAMT, 2),
                                   "ret": round(ret, 2) if ret is not None else None,
@@ -1530,8 +1689,23 @@ def tops_for(n):
                 else:
                     out["losers"].append(rec)
             crows = cth.get(code) or []
-            if len(crows) >= n:
-                net = sum(num(r[1]) for r in crows[-n:]) / HAMT
+            last_de = int(num(bars[-1][0]))
+            win_ct = []
+            covered = False
+            if n <= 1:
+                win_ct = [c for c in crows if int(num(c[0])) == last_de]
+                covered = bool(win_ct)
+            else:
+                target = _date_minus(last_de, n)
+                if target is not None:
+                    for c in crows:
+                        cd = int(num(c[0]))
+                        if target < cd <= last_de:
+                            win_ct.append(c)
+                        if cd <= target:
+                            covered = True
+            if covered and win_ct:
+                net = sum(num(c[1]) for c in win_ct) / HAMT
                 rec = {"code": code, "sym": sym, "name": name, "net_hamt": round(net, 2),
                        "price": num(last[1]), "ret": round(ret, 2) if ret is not None else None}
                 if net >= 0:
@@ -1836,8 +2010,8 @@ def _week_start(dt):
     return dt - timedelta(days=(dt.weekday() - 5) % 7)
 
 
-def weekly_bars(rows):
-    bars = adj_bars(rows)
+def weekly_bars(rows, events=None):
+    bars = adj_bars(rows, events)
     out = []
     cur_key = None
     cur = None
@@ -1864,17 +2038,19 @@ def weekly_bars(rows):
     return out
 
 
-def weekly_closes(rows):
-    return [b[1] for b in weekly_bars(rows)]
+def weekly_closes(rows, events=None):
+    return [b[1] for b in weekly_bars(rows, events)]
 
 
 def indicators_all():
     hist, cth, names = merged_series()
+    adjs = load_adj_all()
     daily, weekly = [], []
     for code, rows in hist.items():
         if not rows or len(rows) < 20:
             continue
-        bars = adj_bars(rows)
+        ev = adjs.get(code)
+        bars = adj_bars(rows, ev)
         if len(bars) < 20:
             continue
         sym, name = names.get(code, (code, code))
@@ -1882,7 +2058,7 @@ def indicators_all():
         rec = ind_record(bars, price)
         rec.update(code=code, sym=sym, name=name)
         daily.append(rec)
-        wb = weekly_bars(rows)
+        wb = weekly_bars(rows, ev)
         if len(wb) >= 20:
             wrec = ind_record(wb, price)
             wrec.update(code=code, sym=sym, name=name)
@@ -1895,6 +2071,7 @@ def indicators_all():
 
 def symbol_detail(code):
     hist, cth, names = merged_series()
+    adjs = load_adj_all()
     rows = hist.get(code) or []
     crows = cth.get(code) or []
     if not rows and code not in names:
@@ -1902,14 +2079,15 @@ def symbol_detail(code):
     with LOCK:
         d = (STATE.get("day") or {}).get(code) or {}
     sym, name = names.get(code, (d.get("sym", ""), d.get("name", "")))
-    bars = adj_bars(rows)
+    ev = adjs.get(code)
+    bars = adj_bars(rows, ev)
     closes = [b[1] for b in bars]
     price = num(d.get("price")) or (closes[-1] if closes else 0)
     ind_d = ind_record(bars, price) if len(closes) >= 20 else None
-    wb = weekly_bars(rows)
+    wb = weekly_bars(rows, ev)
     ind_w = ind_record(wb, price) if len(wb) >= 20 else None
     def ret(days):
-        r = pct_return(closes, days)
+        r = pct_return_bars(bars, days)
         return round(r, 2) if r is not None else None
     net_today = None
     with LOCK:
@@ -1929,7 +2107,7 @@ def symbol_detail(code):
             "net_today_hamt": net_today, "ratio_i": d.get("ratio_i"),
             "queue": d.get("queue"), "qvol_m": round(num(d.get("qvol")) / 1e6, 2) if d and d.get("qvol") else None,
             "ind_daily": ind_d, "ind_weekly": ind_w,
-            "returns": {"1w": ret(5), "2w": ret(10), "1m": ret(21), "3m": ret(63), "6m": ret(126), "1y": ret(252)},
+            "returns": {k: ret(v) for k, v in PERIOD_RET.items()},
             "history": last_rows, "hist_days": len(rows), "ct_days": len(crows)}
 
 
@@ -2052,7 +2230,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(live_payload(since))
             elif path == "/api/tops":
                 n = int(num((qs.get("n") or ["5"])[0]))
-                n = max(1, min(260, n))
+                n = max(1, min(400, n))
                 self._json({"n": n, "lists": tops_for(n), "updated": now_tehran().strftime("%H:%M:%S"),
                             "prep": prep_public(), "day_ready": live_payload(0).get("day_ready", 0)})
             elif path == "/api/indicators":

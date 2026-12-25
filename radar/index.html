@@ -249,7 +249,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
       <p class="hint" id="topsHint"></p>
       <div id="topsBody"><div class="empty"><span class="loader"></span> در حال محاسبه…</div></div>
     </div>
-    <p class="footerNote">بازده از قیمت پایانی تعدیل‌شده (برای افزایش سرمایه و مجمع)، حجم تجمعی از تاریخچهٔ روزانه، و پول حقیقی از تاریخچهٔ ClientType محاسبه می‌شود. بازه‌ها: هفته ۵ روز کاری، ماه ۲۱ روز، سال ۲۵۲ روز کاری.</p>
+    <p class="footerNote">بازده از قیمت پایانی تعدیل‌شده با رویدادهای رسمی TSETMC (افزایش سرمایه و سود نقدی)، حجم تجمعی از تاریخچهٔ روزانه، و پول حقیقی از تاریخچهٔ ClientType محاسبه می‌شود. بازه‌ها: روزانه یک روز کاری؛ هفته ۷، ماه ۳۰ و سال ۳۶۵ روز تقویمی. پول حقیقی امروز تقریبی است.</p>
   </section>
 
   <!-- indicators -->
@@ -325,7 +325,7 @@ const faPct = (x, sign = true) => {
 };
 const clsPct = (x) => x === null || x === undefined ? "" : (Number(x) > 0 ? "pos" : Number(x) < 0 ? "neg" : "");
 const P_LABELS = {"1d":"روزانه","1w":"هفته","2w":"۲ هفته","3w":"۳ هفته","1m":"ماه","2m":"۲ ماهه","3m":"۳ ماهه","6m":"۶ ماهه","1y":"سالانه"};
-const P_DAYS = {"1d":1,"1w":5,"2w":10,"3w":15,"1m":21,"2m":42,"3m":63,"6m":126,"1y":252};
+const P_DAYS = {"1d":1,"1w":7,"2w":14,"3w":21,"1m":30,"2m":60,"3m":90,"6m":180,"1y":365};
 const K_LABELS = {volume:"بیشترین حجم", inflow:"بیشترین ورود پول حقیقی", outflow:"بیشترین خروج پول حقیقی", gainers:"بیشترین رشد", losers:"بیشترین افت"};
 const ALERT_LABELS = {sell_collect:"جمع شدن صف فروش", buy_collapse:"ریختن صف خرید", smart_in:"ورود پول حقیقی", smart_out:"خروج پول حقیقی", volume:"جهش حجم", block:"معامله بلوکی"};
 const ALERT_CLASS = {sell_collect:"green", buy_collapse:"red", smart_in:"green", smart_out:"red", volume:"orange", block:"gold"};
@@ -701,7 +701,8 @@ function renderTops() {
   if (!d) return;
   const list = (d.lists || {})[kind] || [];
   $("#topsUpd").textContent = "محاسبه: " + (d.updated || "—");
-  $("#topsHint").textContent = "بازهٔ «" + P_LABELS[period] + "» (" + faNum(P_DAYS[period]) + " روز کاری) — " + K_LABELS[kind] + " | " + faNum(list.length) + " نماد";
+  const daysTxt = period === "1d" ? "یک روز کاری" : (faNum(P_DAYS[period]) + " روز تقویمی");
+  $("#topsHint").textContent = "بازهٔ «" + P_LABELS[period] + "» (" + daysTxt + ") — " + K_LABELS[kind] + " | " + faNum(list.length) + " نماد";
   const prep = d.prep || {};
   if (!list.length) {
     if (prep.status === "running") $("#topsBody").innerHTML = emptyBox("<span class='loader'></span> تاریخچه در حال آماده‌سازی است (" + faNum(prep.done || 0) + " از " + faNum(prep.total || 0) + " نماد). چند دقیقهٔ دیگر دوباره سر بزنید.");
