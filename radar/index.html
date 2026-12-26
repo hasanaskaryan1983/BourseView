@@ -221,7 +221,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۱۱</span>
+  <span id="verBadge" class="pill">نسخه ۱۲</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -387,6 +387,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
+const PAGE_VER = "12";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -763,7 +764,7 @@ function renderHeader() {
   mb.textContent = live.market_open ? "بازار باز" : "بازار بسته";
   mb.className = "pill " + (live.market_open ? "open" : "closed");
   $("#demoBadge").classList.toggle("hidden", !live.demo);
-  $("#updBadge").textContent = "آخرین به‌روزرسانی: " + (live.last_update || "—") + (live.source ? " | منبع: " + live.source : "") + " | ساعت تهران " + (live.now || "");
+  $("#updBadge").textContent = "آخرین به‌روزرسانی: " + (live.last_update || "—") + (live.source ? " | منبع: " + live.source : "") + " | ساعت تهران " + (live.now || "") + " | دفتر سفارش: " + faNum((live.counts || {}).book || 0);
   const prep = live.prep || {};
   let ptxt = "تاریخچه: ";
   if (prep.status === "running") ptxt += "در حال آماده‌سازی " + faNum(prep.done || 0) + "/" + faNum(prep.total || 0);
@@ -816,6 +817,12 @@ async function pollLive() {
     const j = await r.json();
     live = j;
     if (!cfg && j.cfg) cfg = j.cfg;
+    const vb = $("#verBadge");
+    if (vb) {
+      const sv = j.app_ver ? String(j.app_ver) : "";
+      if (sv && sv !== PAGE_VER) { vb.textContent = "سرور نسخه " + faNum(sv) + " — صفحه " + faNum(PAGE_VER) + "؛ سرور را دوباره اجرا کنید"; vb.className = "pill warn"; }
+      else if (sv) { vb.textContent = "نسخه " + faNum(sv); vb.className = "pill"; }
+    }
     if (firstLive) {
       firstLive = false;
       lastId = j.max_alert_id || 0;

@@ -43,7 +43,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "11"
+APP_VER = "12"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -465,6 +465,116 @@ def watch_quality(rows):
     return priced / n, traded / n
 
 
+def _pick_book_lv1(bl):
+    """سطح ۱ دفتر سفارش از blDs یا bestLimits: ردیف n/number=1؛ ردیف n=0 یعنی دفتر خالی."""
+    rows = [x for x in (bl or []) if isinstance(x, dict)]
+    if not rows:
+        return None
+    numbered = any(x.get("n") is not None or x.get("N") is not None
+                   or x.get("number") is not None or x.get("level") is not None for x in rows)
+    if numbered:
+        for x in rows:
+            lvl = x.get("n", x.get("N", x.get("number", x.get("level"))))
+            if int(num(lvl)) == 1:
+                return x
+        return None
+    return rows[0]
+
+
+def _book_from_lv(x):
+    """قیمت/حجم بهترین خرید و فروش از یک ردیف دفتر (هر دو قالب TSETMC)."""
+    if not x:
+        return 0.0, 0.0, 0.0, 0.0
+    bp = _pick_num(x, "pmd", "pMeDem", "pd", "bid_price")
+    bq = _pick_num(x, "qmd", "qTitMeDem", "qd", "bid_volume")
+    ap = _pick_num(x, "pmo", "pMeOf", "po", "ask_price")
+    aq = _pick_num(x, "qmo", "qTitMeOf", "qo", "ask_volume")
+    return bp, bq, ap, aq
+
+
+def detect_queue(r):
+    """صف واقعی: قیمت آخر روی کف/سقف مجاز، سفارش واقعی روی همان قیمت و نبودن سفارش قابل‌معاملهٔ طرف مقابل."""
+    last = num(r.get("last")); yest = num(r.get("yest"))
+    pmin = num(r.get("pmin")); pmax = num(r.get("pmax"))
+    low = num(r.get("low")); high = num(r.get("high"))
+    bid_p = num(r.get("bid_p")); bid_q = num(r.get("bid_q"))
+    ask_p = num(r.get("ask_p")); ask_q = num(r.get("ask_q"))
+    if last <= 0 or yest <= 0 or pmin <= 0 or pmax <= 0 or pmin >= pmax:
+        return None, 0.0, 0.0
+    if not (pmin <= yest * 1.001 and pmax >= yest * 0.999):
+        return None, 0.0, 0.0
+    tol_lo = pmin * 0.0005
+    if ask_p > 0 and ask_q >= 1 and abs(last - pmin) <= tol_lo and abs(ask_p - pmin) <= tol_lo:
+        if (low <= 0 or low <= pmin + tol_lo) and (bid_p <= 0 or bid_p < pmin - tol_lo or bid_q <= 0):
+            return "sell", ask_q, pmin
+    tol_hi = pmax * 0.0005
+    if bid_p > 0 and bid_q >= 1 and abs(last - pmax) <= tol_hi and abs(bid_p - pmax) <= tol_hi:
+        if (high <= 0 or high >= pmax - tol_hi) and (ask_p <= 0 or ask_p > pmax + tol_hi or ask_q <= 0):
+            return "buy", bid_q, pmax
+    return None, 0.0, 0.0
+
+
+def fetch_best_limits(code, timeout=4):
+    """دفتر سفارش ۵ سطحی یک نماد از TSETMC."""
+    j = get_json(f"{CDN}/BestLimits/{code}", timeout=timeout, retries=0)
+    rows = None
+    if isinstance(j, dict):
+        rows = j.get("bestLimits") if j.get("bestLimits") is not None else j.get("bestLimitsHistory")
+    return rows if isinstance(rows, list) else []
+
+
+def fill_missing_books(rows, limit=20):
+    """نمادهایی که روی کف/سقف مجاز هستند ولی دفتر سفارش‌شان از دیده‌بان نیامد را از BestLimits کامل می‌کند."""
+    cand = []
+    for r in rows or []:
+        if r.get("queue"):
+            continue
+        last = num(r.get("last")); yest = num(r.get("yest"))
+        pmin = num(r.get("pmin")); pmax = num(r.get("pmax"))
+        if last <= 0 or yest <= 0 or pmin <= 0 or pmax <= 0 or pmin >= pmax:
+            continue
+        if not (pmin <= yest * 1.001 and pmax >= yest * 0.999):
+            continue
+        tol_lo = pmin * 0.0005; tol_hi = pmax * 0.0005
+        if abs(last - pmin) <= tol_lo:
+            if num(r.get("ask_p")) > 0 and num(r.get("ask_q")) >= 1:
+                continue
+        elif abs(last - pmax) <= tol_hi:
+            if num(r.get("bid_p")) > 0 and num(r.get("bid_q")) >= 1:
+                continue
+        else:
+            continue
+        cand.append(r)
+        if len(cand) >= limit:
+            break
+    if not cand:
+        return 0
+
+    def one(r):
+        try:
+            lv = _pick_book_lv1(fetch_best_limits(r["code"]))
+            bp, bq, ap, aq = _book_from_lv(lv)
+            if lv and ((bp > 0 and bq > 0) or (ap > 0 and aq > 0)):
+                r["bid_p"], r["bid_q"], r["ask_p"], r["ask_q"] = bp, bq, ap, aq
+                r["has_book"] = True
+                q, qv, qp = detect_queue(r)
+                if q:
+                    r["queue"], r["qvol"], r["qprice"] = q, qv, qp
+                return 1
+        except Exception:
+            pass
+        return 0
+
+    n = 0
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for got in ex.map(one, cand):
+                n += got
+    except Exception:
+        pass
+    return n
+
+
 def parse_watch(items, ct_map=None, de=None):
     """پارس دیده‌بان به ردیف‌های تمیز. ورودی از _norm_cdn_item یا fetch_watch_old رد شده است.
     صف از blDs سطح ۱ (ردیف n=1) خوانده می‌شود."""
@@ -501,46 +611,17 @@ def parse_watch(items, ct_map=None, de=None):
                 # دیده‌بان CDN معمولاً dEven را صفر می‌دهد؛ تاریخ واقعی از GetClosingPriceInfo می‌آید
                 d_even = base_de if base_de > 19000000 else last_market_day()
             h_even = int(num(it.get("hEven")))
-            # بهترین خرید/فروش سطح ۱ از blDs (مثل کد خود TSETMC: ردیف n=1)
-            bid_p = bid_q = ask_p = ask_q = 0.0
-            bl = it.get("blDs") if isinstance(it.get("blDs"), list) else []
-            lv1 = None
-            if any(isinstance(x, dict) and x.get("n") not in (None, "") for x in bl):
-                for x in bl:
-                    if isinstance(x, dict) and int(num(x.get("n"))) == 1:
-                        lv1 = x
-                        break
-            elif bl and isinstance(bl[0], dict):
-                lv1 = bl[0]
-            if lv1:
-                bid_p = num(lv1.get("pmd")); bid_q = num(lv1.get("qmd"))
-                ask_p = num(lv1.get("pmo")); ask_q = num(lv1.get("qmo"))
-            has_book = bool(lv1 and (bid_p > 0 or ask_p > 0) and (bid_q > 0 or ask_q > 0))
-            queue = None
-            qvol = qp = 0.0
-            # شروط سخت‌گیرانهٔ صف: قیمت آخر دقیقاً روی کف/سقف مجاز، سفارش واقعی روی همان قیمت،
-            # نبودن سفارش قابل‌معاملهٔ طرف مقابل روی کف/سقف، و سازگاری کف/سقف مجاز با قیمت دیروز.
-            limits_ok = (yest > 0 and pmin > 0 and pmax > 0 and pmin < pmax
-                         and pmin <= yest * 1.001 and pmax >= yest * 0.999)
-            if limits_ok and ask_p > 0 and ask_q >= 1:
-                tol_lo = pmin * 0.0005
-                if (abs(last - pmin) <= tol_lo and abs(ask_p - pmin) <= tol_lo
-                        and low > 0 and low <= pmin + tol_lo
-                        and (bid_p <= 0 or bid_p < pmin - tol_lo or bid_q <= 0)):
-                    queue, qvol, qp = "sell", ask_q, pmin
-            if queue is None and limits_ok and bid_p > 0 and bid_q >= 1:
-                tol_hi = pmax * 0.0005
-                if (abs(last - pmax) <= tol_hi and abs(bid_p - pmax) <= tol_hi
-                        and high > 0 and high >= pmax - tol_hi
-                        and (ask_p <= 0 or ask_p > pmax + tol_hi or ask_q <= 0)):
-                    queue, qvol, qp = "buy", bid_q, pmax
+            # بهترین خرید/فروش سطح ۱ از blDs (مثل کد خود TSETMC: ردیف n=1؛ n=0 یعنی دفتر خالی)
+            lv1 = _pick_book_lv1(it.get("blDs") if isinstance(it.get("blDs"), list) else [])
+            bid_p, bid_q, ask_p, ask_q = _book_from_lv(lv1)
+            has_book = bool(lv1 and ((bid_p > 0 and bid_q > 0) or (ask_p > 0 and ask_q > 0)))
             c = ct_map.get(code) or {}
             bi = num(c.get("bi_v")); si = num(c.get("si_v"))
             bn = num(c.get("bn_v")); sn = num(c.get("sn_v"))
             net_i_vol = bi - si
             avg_p = (val / vol) if (vol > 0 and val > 0) else 0.0
             net_i_val = net_i_vol * (avg_p or last)
-            out.append({
+            rec = {
                 "code": code, "sym": sym, "name": str(it.get("lvc") or sym).strip(),
                 "last": last, "close": close, "yest": yest, "pmax": pmax, "pmin": pmin,
                 "high": high, "low": low, "trades": trades,
@@ -549,13 +630,16 @@ def parse_watch(items, ct_map=None, de=None):
                 "vol": vol, "val": val, "dEven": d_even, "hEven": h_even,
                 "bid_p": bid_p, "bid_q": bid_q, "ask_p": ask_p, "ask_q": ask_q,
                 "has_book": has_book,
-                "queue": queue, "qvol": qvol, "qprice": qp,
+                "queue": None, "qvol": 0.0, "qprice": 0.0,
                 "bi_v": bi, "si_v": si, "bn_v": bn, "sn_v": sn,
                 "net_i_vol": net_i_vol, "net_i_val": net_i_val,
                 "net_i_hamt": round(net_i_val / HAMT, 4),
                 "ratio_i": round(bi / (bi + si), 3) if (bi + si) > 0 else None,
                 "ct": bool(c),
-            })
+            }
+            q, qv, qp = detect_queue(rec)
+            rec["queue"], rec["qvol"], rec["qprice"] = q, qv, qp
+            out.append(rec)
         except Exception:
             continue
     return out
@@ -627,8 +711,14 @@ def fetch_watch_old(with_prices=False):
 
 
 def parse_ct_all(d):
-    items = ((d or {}).get("clientTypeAllDto") or (d or {}).get("clientType")
-             or (d or {}).get("clientTypeAll") or [])
+    if isinstance(d, list):
+        items = d
+    elif isinstance(d, dict):
+        items = (d.get("clientTypeAllDto") or d.get("clientType") or d.get("clientTypeAll") or [])
+    else:
+        items = []
+    if not isinstance(items, list):
+        items = []
     out = {}
     for it in items:
         try:
@@ -1470,22 +1560,23 @@ def process_snapshot(rows, ct_map, blocks=None):
                     break
             if oldf:
                 delta = net_h - oldf[1]
-                if delta > 0 and net_h > 0 and delta >= 0.005:
+                # تغییر پول حقیقی در پنجره؛ علامت خالص امروز شرط نیست (ورود در روز منفی هم ورود است)
+                if delta >= 0.005:
                     record_signal("smart_in", sym, name, code,
                                   {"delta_hamt": round(delta, 3), "net_hamt": round(net_h, 3), "price": r["last"],
                                    "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, delta)
-                elif delta < 0 and net_h < 0 and abs(delta) >= 0.005:
+                elif delta <= -0.005:
                     record_signal("smart_out", sym, name, code,
                                   {"delta_hamt": round(delta, 3), "net_hamt": round(net_h, 3), "price": r["last"],
                                    "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, abs(delta))
                 if cfg["alert_smart"] and abs(delta) >= cfg["smart_min_hamt"]:
-                    if delta > 0 and net_h > 0:
+                    if delta > 0:
                         if cooldown_ok((code, "smart_in"), 900):
                             msg = f"ورود پول حقیقی به {sym}: {delta:.2f} همت در {cfg['smart_window']} ثانیه (خالص امروز {net_h:.2f} همت)"
                             add_alert("smart_in", sym, name, code, msg,
                                       data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"],
                                             "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
-                    elif delta < 0 and net_h < 0:
+                    elif delta < 0:
                         if cooldown_ok((code, "smart_out"), 900):
                             msg = f"خروج پول حقیقی از {sym}: {abs(delta):.2f} همت در {cfg['smart_window']} ثانیه (خالص امروز {net_h:.2f} همت)"
                             add_alert("smart_out", sym, name, code, msg,
@@ -1572,7 +1663,11 @@ def process_snapshot(rows, ct_map, blocks=None):
                        "vol_spike": sum(1 for v in vol_rows if v["ratio"] >= cfg_effective()["vol_mult"]),
                        "pos": len(pos_changes), "neg": len(neg_changes),
                        "pos_avg": pos_avg, "neg_avg": neg_avg,
-                       "ct": sum(1 for s in smart_rows)},
+                       "ct": sum(1 for s in smart_rows),
+                       "book": sum(1 for r in rows if r.get("has_book")),
+                       "limit_locked": sum(1 for r in rows if r.get("last", 0) > 0 and (
+                           (r.get("pmin", 0) > 0 and abs(r["last"] - r["pmin"]) <= r["pmin"] * 0.0005) or
+                           (r.get("pmax", 0) > 0 and abs(r["last"] - r["pmax"]) <= r["pmax"] * 0.0005)))}, 
         })
         LIVE_SNAP[0] = _state_snapshot()
     if blocks is not None:
@@ -1747,6 +1842,11 @@ def monitor_loop():
                             src = "CDN+قدیمی" if items else "قدیمی"
                 except Exception:
                     pass
+            if market and rows:
+                try:
+                    fill_missing_books(rows)
+                except Exception:
+                    pass
             process_snapshot(rows, ct)
             _qp, q_traded = watch_quality(rows)
             with LOCK:
@@ -1786,6 +1886,7 @@ def invalidate_analysis(db_changed=False):
         IND_CACHE["data"] = None
         IND_CACHE["ver"] = -1
         AVG_CACHE["day"] = ""
+        AVG_CACHE["ver"] = -1
 
 
 def _load_rows_all():
@@ -1833,9 +1934,9 @@ def load_adj_all():
 
 
 def get_avg30():
-    """میانگین حجم ۳۰ روز اخیر هر نماد (بدون روز جاری) از کش."""
+    """میانگین حجم ۳۰ روز اخیر هر نماد (بدون روز جاری) از کش؛ با تغییر روز یا تاریخچه دوباره حساب می‌شود."""
     de = day_even()
-    if AVG_CACHE["day"] == str(de) and AVG_CACHE["avg"]:
+    if AVG_CACHE.get("day") == str(de) and AVG_CACHE.get("ver") == DATA_VER[0] and AVG_CACHE.get("avg"):
         return AVG_CACHE["avg"]
     hist, _ = load_hist_all()
     avgs = {}
@@ -1854,6 +1955,7 @@ def get_avg30():
             avgs[code] = sum(use) / len(use)
     AVG_CACHE["avg"] = avgs
     AVG_CACHE["day"] = str(de)
+    AVG_CACHE["ver"] = DATA_VER[0]
     return avgs
 
 
@@ -2825,8 +2927,14 @@ def compute_board():
                 all_days.add(int(r[0]))
             if r2 and r2[0]:
                 all_days.add(int(r2[0]))
+            live_day = 0
+            for d in day_map.values():
+                if isinstance(d, dict):
+                    de = int(num(d.get("dEven")))
+                    if de > live_day:
+                        live_day = de
             if vol_live:
-                all_days.add(today)
+                all_days.add(live_day if live_day > 19000000 else today)
             if all_days:
                 day = max(all_days)
             for kind, sym, name, code, ts, data in con.execute(
@@ -2943,6 +3051,7 @@ def live_payload(since=0):
     st["now"] = now_tehran().strftime("%H:%M:%S")
     st["today"] = day_str()
     st["demo"] = DEMO
+    st["app_ver"] = APP_VER
     st["prep"] = prep_public()
     st["cfg"] = cfg_effective()
     st["band"] = "باز" if st["market_open"] else "بسته"
@@ -2979,7 +3088,8 @@ def run_diag():
     res = []
     test_code = next(iter(UNIVERSE), "46348559193224090")
     tests = [
-        ("دیده‌بان بازار (GetMarketWatch)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش"))(parse_watch(fetch_watch()))),
+        ("دیده‌بان بازار (GetMarketWatch)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش، {sum(1 for r in rows if r.get('has_book'))} با دفتر سفارش، {sum(1 for r in rows if r.get('queue'))} صف"))(parse_watch(fetch_watch()))),
+        ("دفتر سفارش نماد نمونه (BestLimits)", lambda: (lambda bl: (len(bl), f"{len(bl)} سطح"))(fetch_best_limits(test_code))),
         ("دیده‌بان نسخهٔ قدیمی (MarketWatchPlus)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش"))(parse_watch(fetch_watch_old(with_prices=True)))),
         ("قیمت امروز نماد (GetClosingPriceInfo)", lambda: (lambda q: (1 if q else 0, f"حجم {int(num((q or {}).get('vol'))):,}"))(fetch_closing_info(test_code))),
         ("حقیقی/حقوقی همه (GetClientTypeAll)", lambda: (lambda d: (len(d), "ok"))(fetch_ct_all())),
@@ -3118,6 +3228,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/settings":
                 cfg = save_cfg(body if isinstance(body, dict) else {})
                 AVG_CACHE["day"] = ""
+                AVG_CACHE["ver"] = -1
                 self._json({"ok": True, "cfg": cfg_effective()})
             elif u.path == "/api/prefetch":
                 if not DEMO:
