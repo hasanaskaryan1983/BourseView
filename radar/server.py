@@ -43,7 +43,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "13"
+APP_VER = "14"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -651,18 +651,23 @@ def parse_watch(items, ct_map=None, de=None):
 
 
 def fetch_watch():
-    """دیده‌بان CDN با کلیدهای استانداردشده."""
+    """دیده‌بان CDN با کلیدهای استانداردشده. فهرست باید تقریباً کل بازار را داشته باشد؛
+    اگر نسخهٔ سبک (فقط سهام) کمتر از ۳۰۰ سهم برگرداند، نسخهٔ کامل خوانده و فهرست بزرگ‌تر انتخاب می‌شود."""
+    items = []
     try:
         d = get_json(CDN + WATCH_Q_STOCK, timeout=10, retries=1)
         raw = d.get("marketwatch") or d.get("marketWatch") or []
         items = [_norm_cdn_item(it) for it in raw if isinstance(it, dict)]
-        if sum(1 for it in items if is_stock(it)) >= 30:
+        if sum(1 for it in items if is_stock(it)) >= 300:
             return items
     except Exception:
-        pass
+        items = []
     d = get_json(CDN + WATCH_Q_ALL, timeout=15, retries=1)
     raw = d.get("marketwatch") or d.get("marketWatch") or []
-    return [_norm_cdn_item(it) for it in raw if isinstance(it, dict)]
+    full = [_norm_cdn_item(it) for it in raw if isinstance(it, dict)]
+    if sum(1 for it in full if is_stock(it)) >= sum(1 for it in items if is_stock(it)):
+        return full
+    return items
 
 
 def fetch_watch_list(timeout=25, retries=2):
@@ -3187,8 +3192,37 @@ def compute_board():
     volume = merge_best(vol_items, lambda it: num((it.get("data") or {}).get("ratio")), lambda a, b: a > b)
     volume.sort(key=lambda it: -num((it.get("data") or {}).get("ratio")))
 
+    # قیمت و تغییر هر مورد از آخرین وضعیت زندهٔ همان نماد می‌آید تا عدد کهنهٔ لحظهٔ هشدار نمایش داده نشود.
+    def overlay_live(it):
+        d = day_map.get(it.get("code") or "")
+        dd = it.setdefault("data", {})
+        if isinstance(d, dict):
+            p = num(d.get("price")) or num(d.get("close"))
+            if p > 0:
+                dd["price"] = p
+            if d.get("d") is not None:
+                dd["d"] = d.get("d")
+            if num(d.get("val")) > 0:
+                dd["val_hamt"] = round(num(d.get("val")) / HAMT, 2)
+            if num(d.get("net_i_hamt")) != 0 and d.get("ct"):
+                dd["net_hamt"] = round(num(d.get("net_i_hamt")), 3)
+        return it
+
+    for it in alerts_src + sig_src:
+        overlay_live(it)
+    # خالص پول حقیقی امروز هم منبع کادر است؛ ورود/خروج تدریجی (مثل سامان) که در یک پنجرهٔ کوتاه
+    # جهش بزرگ ندارد ولی خالص امروزش از حد کاربر بیشتر است، جا نمی‌ماند.
+    smart_live = {}
+    for code, d in day_map.items():
+        if not isinstance(d, dict) or not d.get("ct"):
+            continue
+        net = num(d.get("net_i_hamt"))
+        if abs(net) <= 0:
+            continue
+        smart_live[code] = net
     sell_src = []
     smart_in_src, smart_out_src = [], []
+    smart_seen = set()
     qon = bool(cfg.get("alert_queue", True))
     smon = bool(cfg.get("alert_smart", True))
     for it in alerts_src + sig_src:
@@ -3199,19 +3233,37 @@ def compute_board():
             if qon and num(dd.get("absorbed_hamt")) >= qmin and dr >= qdrop:
                 sell_src.append(it)
         elif kind in ("smart_in", "smart_out"):
-            dl = abs(num(dd.get("delta_hamt")))
+            dl_raw = dd.get("delta_hamt")
+            dl = abs(num(dl_raw)) if dl_raw is not None else abs(num(dd.get("net_hamt")))
             if smon and ((smin > 0 and dl >= smin) or (smin <= 0 and dl > 0)):
+                smart_seen.add(it.get("code") or "")
                 (smart_in_src if kind == "smart_in" else smart_out_src).append(it)
+    if smon:
+        for code, net in smart_live.items():
+            if code in smart_seen:
+                continue
+            if not ((smin > 0 and abs(net) >= smin) or (smin <= 0 and abs(net) > 0)):
+                continue
+            d = day_map.get(code) or {}
+            (smart_in_src if net > 0 else smart_out_src).append({
+                "ts": None, "day": day, "kind": "smart_in" if net > 0 else "smart_out",
+                "sym": d.get("sym", ""), "name": d.get("name", ""), "code": code, "msg": "",
+                "data": {"delta_hamt": None, "net_hamt": round(net, 3),
+                         "price": num(d.get("price")) or num(d.get("close")), "d": d.get("d"),
+                         "val_hamt": round(num(d.get("val")) / HAMT, 2)}})
     sell = merge_best(sell_src, lambda it: num((it.get("data") or {}).get("absorbed_hamt")), lambda a, b: a > b)
     sell.sort(key=lambda it: -num((it.get("data") or {}).get("absorbed_hamt")))
-    def sm_key(it):
+    def sm_amt(it):
         dd = it.get("data") or {}
-        dl, v = num(dd.get("delta_hamt")), val_of(it)
-        return (abs(dl) / v * 100.0) if v > 0 else 0.0
-    sin = merge_best(smart_in_src, lambda it: abs(num((it.get("data") or {}).get("delta_hamt"))), lambda a, b: a > b)
-    sout = merge_best(smart_out_src, lambda it: abs(num((it.get("data") or {}).get("delta_hamt"))), lambda a, b: a > b)
-    sin.sort(key=lambda it: (-sm_key(it), -abs(num((it.get("data") or {}).get("delta_hamt")))))
-    sout.sort(key=lambda it: (-sm_key(it), abs(num((it.get("data") or {}).get("delta_hamt")))))
+        v = dd.get("delta_hamt")
+        return abs(num(v)) if v is not None else abs(num(dd.get("net_hamt")))
+    def sm_key(it):
+        dl, v = sm_amt(it), val_of(it)
+        return (dl / v * 100.0) if v > 0 else 0.0
+    sin = merge_best(smart_in_src, sm_amt, lambda a, b: a > b)
+    sout = merge_best(smart_out_src, sm_amt, lambda a, b: a > b)
+    sin.sort(key=lambda it: (-sm_key(it), -sm_amt(it)))
+    sout.sort(key=lambda it: (-sm_key(it), sm_amt(it)))
     return {"day": day, "items": {"volume": volume[:300], "sell_collect": sell[:300],
                                 "smart_in": sin[:300], "smart_out": sout[:300]}}
 
@@ -3284,6 +3336,37 @@ def scan_list(kind):
     return rows
 
 
+def peek_symbol(q):
+    """وضعیت کامل یک نماد (یا نام) در داده زنده، تاریخچه و حقیقی/حقوقی — برای عیب‌یابی."""
+    q = str(q or "").strip()
+    with LOCK:
+        rows = dict(STATE.get("day") or {})
+    avgs = get_avg30()
+    hist, _ = load_hist_all()
+    out = []
+    for code, d in rows.items():
+        if not isinstance(d, dict):
+            continue
+        if q and q not in (d.get("sym", ""), d.get("name", ""), code):
+            continue
+        avg = avgs.get(code)
+        vol = num(d.get("vol"))
+        hrows = hist.get(code) or []
+        out.append({
+            "sym": d.get("sym"), "name": d.get("name"), "code": code,
+            "price": d.get("price"), "close": d.get("close"), "d": d.get("d"), "yest": d.get("yest"),
+            "vol_m": round(vol / 1e6, 2), "avg30_m": round(avg / 1e6, 2) if avg else None,
+            "ratio": round(vol / avg, 2) if avg else None,
+            "val_hamt": round(num(d.get("val")) / HAMT, 2),
+            "ct": bool(d.get("ct")), "net_hamt": d.get("net_i_hamt"), "ratio_i": d.get("ratio_i"),
+            "queue": d.get("queue"), "qvol_m": round(num(d.get("qvol")) / 1e6, 1),
+            "has_book": bool(num(d.get("bid_p")) or num(d.get("ask_p"))),
+            "hist_days": len(hrows), "hist_last3_day": [int(num(r[0])) for r in hrows[-3:]],
+            "hist_last3_vol_m": [round(num(r[2]) / 1e6, 2) for r in hrows[-3:]],
+        })
+    return {"q": q, "count": len(out), "watch_rows": len(rows), "items": out[:20]}
+
+
 def run_diag():
     res = []
     test_code = next(iter(UNIVERSE), "46348559193224090")
@@ -3297,8 +3380,33 @@ def run_diag():
         return (1 if av else 0,
                 f"{test_code}: آخرین روز تاریخچه {last_d}، {len(rows)} روز، میانگین ۳۰ روزه {((av or 0) / 1e6):.2f} م")
 
+    def coverage_diag():
+        items = fetch_watch()
+        stocks = [it for it in items if is_stock(it)]
+        syms = {str(it.get("lva") or "").strip() for it in stocks}
+        names = ("سامان", "امین", "زشک")
+        got = [s for s in names if s in syms]
+        return (len(stocks), f"{len(stocks)} سهم (کل ردیف‌ها {len(items)})؛ از نمونه‌ها: {'، '.join(got) if got else 'هیچ‌کدام'}")
+
+    def sample_diag():
+        with LOCK:
+            rows = dict(STATE.get("day") or {})
+        avgs = get_avg30()
+        parts = []
+        for nm in ("سامان", "امین", "زشک"):
+            hit = [(c, d) for c, d in rows.items() if isinstance(d, dict) and d.get("sym") == nm]
+            if not hit:
+                parts.append(nm + ": در داده زنده نیست")
+                continue
+            c, d = hit[0]
+            av = avgs.get(c)
+            parts.append(f"{nm}: حجم {num(d.get('vol')) / 1e6:.1f} م، میانگین {((av or 0) / 1e6):.1f} م، حقیقی/حقوقی {'دارد' if d.get('ct') else 'ندارد'}، خالص {num(d.get('net_i_hamt')):.2f} همت، قیمت {num(d.get('price')):,.0f}")
+        return (len(rows), " | ".join(parts)) if rows else (0, "داده زنده هنوز نرسیده")
+
     tests = [
         ("تاریخچهٔ ذخیره‌شده و میانگین ۳۰ روزه", avg_diag),
+        ("پوشش کل بازار و نمادهای نمونه", coverage_diag),
+        ("سامان/امین/زشک در داده زنده", sample_diag),
         ("دیده‌بان بازار (GetMarketWatch)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش، {sum(1 for r in rows if r.get('has_book'))} با دفتر سفارش، {sum(1 for r in rows if r.get('queue'))} صف"))(parse_watch(fetch_watch()))),
         ("دفتر سفارش نماد نمونه (BestLimits)", lambda: (lambda bl: (len(bl), f"{len(bl)} سطح"))(fetch_best_limits(test_code))),
         ("دیده‌بان نسخهٔ قدیمی (MarketWatchPlus)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش"))(parse_watch(fetch_watch_old(with_prices=True)))),
@@ -3423,6 +3531,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"kind": kind, "items": scan_list(kind)})
             elif path == "/api/diag":
                 self._json(run_diag())
+            elif path == "/api/peek":
+                self._json(peek_symbol((qs.get("q") or [""])[0]))
             else:
                 self._json({"error": "not found"}, 404)
         except Exception as e:

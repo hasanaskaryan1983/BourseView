@@ -221,7 +221,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۱۳</span>
+  <span id="verBadge" class="pill">نسخه ۱۴</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -387,7 +387,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "13";
+const PAGE_VER = "14";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -1103,9 +1103,15 @@ function abDelta(a) {
   const d = a.data || {};
   return d.delta_hamt === undefined || d.delta_hamt === null ? null : Number(d.delta_hamt);
 }
+function abFlowAmt(a) {
+  const dl = abDelta(a);
+  if (dl !== null) return Math.abs(dl);
+  const d = a.data || {};
+  return d.net_hamt === undefined || d.net_hamt === null ? 0 : Math.abs(Number(d.net_hamt));
+}
 function abRel(a) {
-  const dl = abDelta(a), v = abVal(a);
-  if (dl === null || v === null || v <= 0) return null;
+  const dl = abFlowAmt(a), v = abVal(a);
+  if (v === null || v <= 0) return null;
   return dl / v * 100;
 }
 function abPrice(a) {
@@ -1127,21 +1133,21 @@ function abItems(kind) {
   else if (kind === "smart_in") {
     if (abSort.smart_in === "rel") out.sort((x, y) => {
       const rx = abRel(x), ry = abRel(y);
-      if (rx === null && ry === null) return dnum(y, "delta_hamt") - dnum(x, "delta_hamt");
+      if (rx === null && ry === null) return abFlowAmt(y) - abFlowAmt(x);
       if (rx === null) return 1;
       if (ry === null) return -1;
       return ry - rx;
     });
-    else out.sort((x, y) => dnum(y, "delta_hamt") - dnum(x, "delta_hamt"));
+    else out.sort((x, y) => abFlowAmt(y) - abFlowAmt(x));
   } else if (kind === "smart_out") {
     if (abSort.smart_out === "rel") out.sort((x, y) => {
       const rx = abRel(x), ry = abRel(y);
-      if (rx === null && ry === null) return dnum(x, "delta_hamt") - dnum(y, "delta_hamt");
+      if (rx === null && ry === null) return abFlowAmt(y) - abFlowAmt(x);
       if (rx === null) return 1;
       if (ry === null) return -1;
       return rx - ry;
     });
-    else out.sort((x, y) => dnum(x, "delta_hamt") - dnum(y, "delta_hamt"));
+    else out.sort((x, y) => abFlowAmt(y) - abFlowAmt(x));
   }
   return out;
 }
@@ -1162,7 +1168,9 @@ function renderAlertBoard() {
       else if (k === "sell_collect") sub = esc(top.sym) + " " + faHmt(d.absorbed_hamt) + " همت";
       else {
         const dl = abDelta(top);
-        sub = esc(top.sym) + " " + (dl === null ? "—" : (dl >= 0 ? "+" : "−") + faHmt(Math.abs(dl)) + " همت");
+        const d = top.data || {};
+        const amt = dl !== null ? dl : (d.net_hamt === undefined || d.net_hamt === null ? null : Number(d.net_hamt));
+        sub = esc(top.sym) + " " + (amt === null ? "—" : (amt >= 0 ? "+" : "−") + faHmt(Math.abs(amt)) + " همت");
         const rl = abRel(top);
         if (rl !== null) sub += " (" + faNum(Math.abs(rl), 1) + "٪ ارزش)";
       }
@@ -1207,8 +1215,8 @@ function openAlertBox(kind) {
     }));
   } else {
     const mode = abSort[kind] || "rel";
-    h += "<div class='chips' id='abSort'><button data-s='rel'" + (mode === "rel" ? " class='on'" : "") + ">ترتیب: نسبت به ارزش امروز (٪)</button><button data-s='amount'" + (mode === "amount" ? " class='on'" : "") + ">ترتیب: مبلغ تغییر پنجره (همت)</button></div>";
-    h += table(["نماد", "قیمت / تغییر", "تغییر پنجره (همت)", "خالص امروز (همت)", "ارزش امروز (همت)", "درصد تغییر به ارزش", "زمان"], items.map(a => {
+    h += "<div class='chips' id='abSort'><button data-s='rel'" + (mode === "rel" ? " class='on'" : "") + ">ترتیب: نسبت به ارزش امروز (٪)</button><button data-s='amount'" + (mode === "amount" ? " class='on'" : "") + ">ترتیب: اندازهٔ جریان پول (همت)</button></div>";
+    h += table(["نماد", "قیمت / تغییر", "تغییر پنجره (همت)", "خالص امروز (همت)", "ارزش امروز (همت)", "درصد به ارزش", "زمان"], items.map(a => {
       const d = a.data || {};
       const dl = abDelta(a), net = (d.net_hamt === undefined || d.net_hamt === null) ? null : Number(d.net_hamt);
       const rl = abRel(a), v = abVal(a);
