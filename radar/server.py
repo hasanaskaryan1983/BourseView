@@ -39,6 +39,11 @@ FONT_PATH = ROOT.parent / "app" / "assets" / "fonts" / "Vazirmatn-Regular.ttf"
 DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
+SERVER_LOG = DATA / "server.log"
+APP_VER = "5"
+LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
+             "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
+             "blocks", "block_status", "source")
 
 CDN = "https://cdn.tsetmc.com/api"
 HDR = {
@@ -123,6 +128,7 @@ STATE = {
     "phase": "",
     "source": "—",
 }
+LIVE_SNAP = [None]  # آخرین نسخهٔ آمادهٔ STATE برای وقتی قفل STATE آزاد نیست
 TRADE_DAY = {"day": 0, "ts": 0.0}  # تاریخ واقعی روز معاملاتی از TSETMC (کش کوتاه)
 QHIST = {}          # code -> deque[(ts, queue_vol, queue_price, kind)]
 FLOWHIST = {}       # code -> deque[(ts, net_hamt)]
@@ -1523,6 +1529,7 @@ def process_snapshot(rows, ct_map, blocks=None):
                        "pos_avg": pos_avg, "neg_avg": neg_avg,
                        "ct": sum(1 for s in smart_rows)},
         })
+        LIVE_SNAP[0] = _state_snapshot()
     if blocks is not None:
         with LOCK:
             b = STATE.get("blocks") or []
@@ -2692,15 +2699,38 @@ def alerts_from_db(limit=200):
     return out
 
 
+def _state_snapshot():
+    """کپی سبک از STATE (داخل LOCK صدا زده شود)."""
+    out = {}
+    for k in LIVE_KEYS:
+        v = STATE.get(k)
+        out[k] = list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v)
+    rec = [a for a in STATE.get("alerts_recent", [])
+           if a.get("kind") != "block" or is_stock_symbol(a.get("sym"), a.get("name"))]
+    out["alerts_recent"] = list(rec[:50])
+    out["max_alert_id"] = STATE.get("max_alert_id", 0)
+    out["day_ready"] = len(STATE.get("day") or {})
+    return out
+
+
 def live_payload(since=0):
-    with LOCK:
-        st = {k: STATE.get(k) for k in ("status", "last_update", "market_open", "stocks", "counts",
-                                        "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
-                                        "blocks", "block_status", "source")}
-        rec = [a for a in STATE.get("alerts_recent", []) if a.get("kind") != "block" or is_stock_symbol(a.get("sym"), a.get("name"))]
-        st["alerts_recent"] = [a for a in rec if a["id"] > since][:30] if since else rec[:50]
-        st["max_alert_id"] = STATE.get("max_alert_id", 0)
-        st["day_ready"] = len(STATE.get("day") or {})
+    # هرگز روی قفل STATE بی‌نهایت منتظر نمی‌مانیم؛ اگر قفل آزاد نشد آخرین نسخهٔ آماده را می‌دهیم.
+    got = LOCK.acquire(timeout=2)
+    if got:
+        try:
+            st = _state_snapshot()
+        finally:
+            LOCK.release()
+    else:
+        src = LIVE_SNAP[0] or {}
+        st = {k: src.get(k) for k in LIVE_KEYS}
+        rec = src.get("alerts_recent") or []
+        st["alerts_recent"] = rec[:50]
+        st["max_alert_id"] = src.get("max_alert_id", 0)
+        st["day_ready"] = src.get("day_ready", 0)
+        st["status"] = (st.get("status") or "") + " — سرور مشغول است؛ آخرین وضعیت"
+    rec = st.get("alerts_recent") or []
+    st["alerts_recent"] = [a for a in rec if a.get("id", 0) > since][:30] if since else rec[:50]
     st["now"] = now_tehran().strftime("%H:%M:%S")
     st["today"] = day_str()
     st["demo"] = DEMO
@@ -2769,7 +2799,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "BourseRadar/1.0"
 
     def log_message(self, fmt, *args):
-        pass
+        try:
+            with open(SERVER_LOG, "a", encoding="utf-8") as f:
+                f.write(now_tehran().strftime("%H:%M:%S") + " " + self.client_address[0] + " " +
+                        (fmt % args) + "\n")
+        except Exception:
+            pass
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         try:
@@ -2883,6 +2918,11 @@ def main():
                     p.unlink()
         except Exception:
             pass
+    try:
+        SERVER_LOG.write_text(now_tehran().strftime("%Y-%m-%d %H:%M:%S") + f" START ver={APP_VER} demo={DEMO} port={args.port}\n",
+                              encoding="utf-8")
+    except Exception:
+        pass
     init_db()
     load_cfg()
     load_universe()

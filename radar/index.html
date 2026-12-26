@@ -206,6 +206,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
+  <span id="verBadge" class="pill">نسخه ۵</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -404,6 +405,17 @@ restoreCache();
 function cacheFresh(ts, ttlMs) { return !!ts && (Date.now() - ts) < ttlMs; }
 function topsTtl() { return (live && live.market_open) ? 30000 : 900000; }
 function indTtl() { return (live && live.market_open) ? 60000 : 1800000; }
+/* fetch با مهلت زمانی تا صفحه هرگز روی درخواست گیرکرده معلق نماند */
+function fetchT(url, opts, ms) {
+  const ctl = ("AbortController" in window) ? new AbortController() : null;
+  const o = Object.assign({}, opts || {});
+  if (ctl) o.signal = ctl.signal;
+  const timer = setTimeout(() => { if (ctl) { try { ctl.abort(); } catch (e) {} } }, ms || 10000);
+  return fetch(url, o).catch(e => {
+    if (e && (e.name === "AbortError" || String(e.message || "").toLowerCase().indexOf("abort") >= 0)) throw new Error("سرور در زمان مقرر پاسخ نداد");
+    throw e;
+  }).finally(() => clearTimeout(timer));
+}
 
 /* ---------- sound / notification ---------- */
 function initAudio() {
@@ -491,7 +503,7 @@ function openSymbol(code) {
   const m = $("#modal");
   $("#modalBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال دریافت جزئیات…</div>";
   m.classList.remove("hidden");
-  fetch("/api/symbol/" + encodeURIComponent(code)).then(r => r.json().then(j => ({ok:r.ok, j}))).then(({ok,j}) => {
+  fetchT("/api/symbol/" + encodeURIComponent(code), {cache: "no-store"}, 15000).then(r => r.json().then(j => ({ok:r.ok, j}))).then(({ok,j}) => {
     if (!ok) { $("#modalBody").innerHTML = emptyBox(esc(j.error || "خطا")); return; }
     renderSymbol(j);
   }).catch(e => { $("#modalBody").innerHTML = emptyBox("خطا در دریافت جزئیات: " + esc(e.message)); });
@@ -558,7 +570,7 @@ async function openCardList(kind) {
   $("#modalBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال دریافت فهرست…</div>";
   m.classList.remove("hidden");
   try {
-    const r = await fetch("/api/scan/" + encodeURIComponent(kind), {cache: "no-store"});
+    const r = await fetchT("/api/scan/" + encodeURIComponent(kind), {cache: "no-store"}, 15000);
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || "خطا");
     renderCardList(kind, j.items || []);
@@ -763,10 +775,18 @@ function renderHeader() {
 }
 
 /* ---------- polling ---------- */
+let pollBusy = false;
+let pollTimer = null;
+function schedulePoll() {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(pollLive, 1500);
+}
 async function pollLive() {
+  if (pollBusy) return;
+  pollBusy = true;
   try {
     const since = firstLive ? 0 : lastId;
-    const r = await fetch("/api/live?since=" + since, {cache: "no-store"});
+    const r = await fetchT("/api/live?since=" + since, {cache: "no-store"}, 8000);
     if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
     live = j;
@@ -782,17 +802,21 @@ async function pollLive() {
       }
       if ((j.max_alert_id || 0) > lastId && !fresh.length) lastId = j.max_alert_id;
     }
+    const cb = $("#connBadge");
+    if (cb && !cb.classList.contains("hidden") && cb.dataset.src === "poll") { cb.classList.add("hidden"); cb.dataset.src = ""; }
     renderHeader();
     renderLive();
     if (curTab === "alerts" && !alertsLoading) renderPrepSettings();
   } catch (e) {
     const cb = $("#connBadge");
     cb.classList.remove("hidden");
-    cb.textContent = "قطع ارتباط با سرور محلی رادار — سرور را باز نگه دارید";
+    cb.dataset.src = "poll";
+    cb.textContent = "قطع ارتباط با سرور محلی رادار — " + (e && e.message ? e.message : "سرور را باز نگه دارید");
     cb.className = "pill warn";
   }
+  pollBusy = false;
+  schedulePoll();
 }
-setInterval(pollLive, 1500);
 
 /* ---------- tabs ---------- */
 function switchTab(t) {
@@ -832,7 +856,7 @@ async function loadTops(force) {
   topsBusy[p] = true;
   topsLoading = true;
   try {
-    const r = await fetch("/api/tops?n=" + n, {cache: "no-store"});
+    const r = await fetchT("/api/tops?n=" + n, {cache: "no-store"}, 60000);
     if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
     j._ts = Date.now();
@@ -894,7 +918,7 @@ async function loadIndicators(force) {
   if (indLoading) return;
   indLoading = true;
   try {
-    const r = await fetch("/api/indicators", {cache: "no-store"});
+    const r = await fetchT("/api/indicators", {cache: "no-store"}, 90000);
     if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
     j._ts = Date.now();
@@ -1017,7 +1041,7 @@ let alertsLoading = false;
 async function loadAlerts() {
   alertsLoading = true;
   try {
-    const r = await fetch("/api/alerts?limit=200", {cache: "no-store"});
+    const r = await fetchT("/api/alerts?limit=200", {cache: "no-store"}, 15000);
     const j = await r.json();
     const map = {};
     (alertsList || []).forEach(a => map[a.id] = a);
@@ -1099,7 +1123,7 @@ async function runDiag() {
   const el = $("#diagBody");
   el.innerHTML = "<div class='empty'><span class='loader'></span> در حال تست اتصال به TSETMC… (ممکن است چند ثانیه طول بکشد)</div>";
   try {
-    const r = await fetch("/api/diag");
+    const r = await fetchT("/api/diag", {}, 120000);
     const j = await r.json();
     el.innerHTML = (j.tests || []).map(t => "<div class='diagline'><span>" + (t.ok ? "✅" : "❌") + " " + esc(t.name) + "</span><span class='muted'>" + esc(t.detail) + " • " + faNum(t.ms || 0) + "ms</span></div>").join("") +
       "<p class='hint'>زمان: " + esc(j.ts || "") + " — فایل: <code>" + esc(j.file || "") + "</code></p>";
@@ -1107,7 +1131,15 @@ async function runDiag() {
 }
 
 /* ---------- boot ---------- */
-buildChips();
+window.addEventListener("error", (ev) => {
+  try {
+    const cb = $("#connBadge");
+    cb.classList.remove("hidden");
+    cb.dataset.src = "err";
+    cb.textContent = "خطای صفحه: " + (ev.message || "نامشخص");
+  } catch (e) {}
+});
+try { buildChips(); } catch (e) { const cb = $("#connBadge"); cb.classList.remove("hidden"); cb.textContent = "خطای صفحه: " + (e.message || e); }
 pollLive();
 loadAlerts();
 </script>
