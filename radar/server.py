@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import sys
 import threading
@@ -65,12 +66,12 @@ OLD_WATCH_URLS = [
 OLD_WATCH_COLS = ["ins_code", "isin", "l18", "l30", "heven", "pf", "pc", "pl", "tno",
                   "tvol", "tval", "pmin", "pmax", "py", "eps", "bvol", "visitcount",
                   "flow", "cs", "tmax", "tmin", "z", "yval", "predtran", "buyop", "cgrvalcot"]
+# معاملات بلوکی: GetTradeTop/Block/{flow} — flow 1 بورس، 2 فرابورس (BlockOTC)، 11/12 بازار اول و دوم
 BLOCK_URLS = [
-    CDN + "/ClosingPrice/GetTradeTop/Block/0/50",
-    CDN + "/ClosingPrice/GetTradeTop/Block/1/50",
-    CDN + "/Trade/GetBlockTransactions/0/50",
-    "https://old.tsetmc.com/tsev2/data/BlockTransactions.aspx",
-    "https://old.tsetmc.com/tsev2/excel/BlockTransactions.aspx?d=0",
+    CDN + "/ClosingPrice/GetTradeTop/Block/1/60",
+    CDN + "/ClosingPrice/GetTradeTop/Block/12/60",
+    CDN + "/ClosingPrice/GetTradeTop/Block/11/60",
+    CDN + "/ClosingPrice/GetTradeTop/Block/2/60",
 ]
 # بازه‌ها بر حسب روز تقویمی هستند (۱ روز = یک روز کاری قبل) تا با نمودارهای مرجع هم‌خوان باشند؛
 # برای سهم‌های متوقف/کم‌معامله، شمردن «تعداد ردیف» بازه را اشتباه طولانی می‌کرد.
@@ -193,6 +194,31 @@ def is_stock(it):
         return False
     sym = str(it.get("lva") or it.get("lVal18AFC") or "").strip()
     return bool(sym) and len(sym) <= 8 and not any(c.isdigit() for c in sym) and not sym.endswith("ح")
+
+
+FUND_NAME_WORDS = ("صندوق", "اوراق", "تسهیلات", "گواهی", "اختیار", "حق تقدم", "سلف")
+
+
+def is_stock_symbol(sym, name=""):
+    """تشخیص سهم عادی از نام/نماد (برای ردیف‌های بلوکی و هشدارهای قدیمی که yVal ندارند).
+    نماد بلوکی سهم یک پسوند عددی دارد (مثل خساپا4)؛ پایهٔ آن باید در فهرست سهم‌های واقعی باشد."""
+    s = str(sym or "").strip()
+    n = str(name or "")
+    if not s:
+        return False
+    if any(w in n for w in FUND_NAME_WORDS) or any(w in s for w in ("صندوق", "اوراق", "حق تقدم")):
+        return False
+    base = re.sub(r"\d+$", "", s).strip()
+    try:
+        syms = {v[0] for v in UNIVERSE.values()}
+    except Exception:
+        syms = set()
+    if s in syms or base in syms:
+        return True
+    if not syms:
+        # اگر فهرست سهم‌ها هنوز نیامده، فقط نماد بدون رقم/حق تقدم را بپذیر (صندوق‌ها از نام رد شدند)
+        return bool(base) and len(base) <= 8 and not re.search(r"[A-Za-z0-9]", base)
+    return False
 
 
 def market_hours(dt=None):
@@ -478,12 +504,25 @@ def parse_watch(items, ct_map=None, de=None):
             if lv1:
                 bid_p = num(lv1.get("pmd")); bid_q = num(lv1.get("qmd"))
                 ask_p = num(lv1.get("pmo")); ask_q = num(lv1.get("qmo"))
+            has_book = bool(lv1 and (bid_p > 0 or ask_p > 0) and (bid_q > 0 or ask_q > 0))
             queue = None
             qvol = qp = 0.0
-            if pmin > 0 and ask_q > 0 and last <= pmin * 1.0005 and (ask_p <= pmin * 1.0005 or ask_p == 0):
-                queue, qvol, qp = "sell", ask_q, pmin
-            elif pmax > 0 and bid_q > 0 and last >= pmax * 0.9995 and (bid_p >= pmax * 0.9995 or bid_p == 0):
-                queue, qvol, qp = "buy", bid_q, pmax
+            # شروط سخت‌گیرانهٔ صف: قیمت آخر دقیقاً روی کف/سقف مجاز، سفارش واقعی روی همان قیمت،
+            # نبودن سفارش قابل‌معاملهٔ طرف مقابل روی کف/سقف، و سازگاری کف/سقف مجاز با قیمت دیروز.
+            limits_ok = (yest > 0 and pmin > 0 and pmax > 0 and pmin < pmax
+                         and pmin <= yest * 1.001 and pmax >= yest * 0.999)
+            if limits_ok and ask_p > 0 and ask_q >= 1:
+                tol_lo = pmin * 0.0005
+                if (abs(last - pmin) <= tol_lo and abs(ask_p - pmin) <= tol_lo
+                        and low > 0 and low <= pmin + tol_lo
+                        and (bid_p <= 0 or bid_p < pmin - tol_lo or bid_q <= 0)):
+                    queue, qvol, qp = "sell", ask_q, pmin
+            if queue is None and limits_ok and bid_p > 0 and bid_q >= 1:
+                tol_hi = pmax * 0.0005
+                if (abs(last - pmax) <= tol_hi and abs(bid_p - pmax) <= tol_hi
+                        and high > 0 and high >= pmax - tol_hi
+                        and (ask_p <= 0 or ask_p > pmax + tol_hi or ask_q <= 0)):
+                    queue, qvol, qp = "buy", bid_q, pmax
             c = ct_map.get(code) or {}
             bi = num(c.get("bi_v")); si = num(c.get("si_v"))
             bn = num(c.get("bn_v")); sn = num(c.get("sn_v"))
@@ -498,6 +537,7 @@ def parse_watch(items, ct_map=None, de=None):
                 "dc": round((close / yest - 1) * 100, 2) if yest > 0 else None,
                 "vol": vol, "val": val, "dEven": d_even, "hEven": h_even,
                 "bid_p": bid_p, "bid_q": bid_q, "ask_p": ask_p, "ask_q": ask_q,
+                "has_book": has_book,
                 "queue": queue, "qvol": qvol, "qprice": qp,
                 "bi_v": bi, "si_v": si, "bn_v": bn, "sn_v": sn,
                 "net_i_vol": net_i_vol, "net_i_val": net_i_val,
@@ -700,12 +740,14 @@ def fetch_ct_hist(code):
             d = int(num(it.get("recDate") or it.get("dEven")))
             if d < 19000000:
                 continue
-            has_val = ("buy_I_Value" in it) or ("sell_I_Value" in it)
-            if has_val:
-                net_val = num(it.get("buy_I_Value")) - num(it.get("sell_I_Value"))
+            # فقط وقتی ارزش خرید و فروش حقیقی از خود TSETMC آمده باشد (ریال)؛ وگرنه صفر ساختگی نمی‌سازیم
+            bi_v = num(it.get("buy_I_Volume")); si_v = num(it.get("sell_I_Volume"))
+            bv = num(it.get("buy_I_Value")); sv = num(it.get("sell_I_Value"))
+            if (bv + sv) > 0:
+                net_val = bv - sv
             else:
                 net_val = None
-            net_vol = num(it.get("buy_I_Volume")) - num(it.get("sell_I_Volume"))
+            net_vol = bi_v - si_v
             rows.append([d, net_val, net_vol])
         except Exception:
             continue
@@ -775,62 +817,77 @@ def fetch_adjust_events(code):
 
 
 def fetch_blocks(timeout=6):
-    """تلاش برای خواندن معاملات بلوکی از منابع شناخته‌شده؛ اگر هیچ‌کدام پاسخ نداد صادقانه «ناموجود» برمی‌گردد."""
+    """معاملات بلوکی فقط برای سهام عادی از TSETMC (GetTradeTop/Block/{flow})؛ صندوق/اوراق/حق تقدم حذف می‌شود.
+    هر ردیف، جمع بلوکی همان نماد در روز است (نماد بلوکی با پسوند ۴)."""
     errors = []
-    rows = None
+    seen = set()
+    rows = []
+    got_any = False
     for url in BLOCK_URLS:
         try:
             txt = get_text(url, timeout=timeout, retries=0)
             if not txt or not txt.strip():
                 errors.append("خالی")
                 continue
-            rows = None
-            st = txt.lstrip()[:1]
-            if st in "[{":
-                try:
-                    j = json.loads(txt)
-                    lst = None
-                    if isinstance(j, list):
-                        lst = j
-                    elif isinstance(j, dict):
-                        for v in j.values():
-                            if isinstance(v, list) and v and isinstance(v[0], dict):
-                                lst = v
-                                break
-                    if lst:
-                        rows = []
-                        for it in lst:
-                            if not isinstance(it, dict):
-                                continue
-                            inst = it.get("instrument") if isinstance(it.get("instrument"), dict) else {}
-                            g = lambda *ks: next((it.get(k) for k in ks if it.get(k) not in (None, "")), None) or \
-                                            next((inst.get(k) for k in ks if inst.get(k) not in (None, "")), None)
-                            sym = str(g("lVal18AFC", "symbol", "sym", "lVal18", "l18") or "").strip()
-                            qty = num(g("qTitTran", "qTotTran5J", "volume", "qty", "quantity", "tvol"))
-                            if not sym or qty <= 0:
-                                continue
-                            price = num(g("pTran", "price", "pClosing", "last", "pl", "pc"))
-                            val = num(g("value", "qTotCap", "tval", "val"))
-                            if val <= 0 and price > 0:
-                                val = qty * price
-                            if val > 0 and price <= 0:
-                                price = val / qty
-                            if price <= 0 or val <= 0:
-                                continue  # ردیف بدون قیمت/ارزش معتبر نمایش داده نمی‌شود
-                            rows.append({"sym": sym, "name": str(g("lVal30", "name") or sym).strip(),
-                                         "qty": qty, "price": price, "val_rials": val,
-                                         "raw": it})
-                        if rows:
-                            break
-                except Exception as e:
-                    errors.append(f"json:{type(e).__name__}")
+            if txt.lstrip()[:1] not in "[{":
+                errors.append("فرمت ناشناخته")
+                continue
+            j = json.loads(txt)
+            lst = None
+            if isinstance(j, list):
+                lst = j
+            elif isinstance(j, dict):
+                for v in j.values():
+                    if isinstance(v, list) and (not v or isinstance(v[0], dict)):
+                        lst = v
+                        break
+            if lst is None:
+                errors.append("ساختار نامعتبر")
+                continue
+            got_any = True
+            for it in lst:
+                if not isinstance(it, dict):
                     continue
-            errors.append("فرمت ناشناخته")
+                inst = it.get("instrument") if isinstance(it.get("instrument"), dict) else {}
+
+                def g(*ks, _it=it, _inst=inst):
+                    for src in (_it, _inst):
+                        for k in ks:
+                            if src.get(k) not in (None, ""):
+                                return src.get(k)
+                    return None
+
+                sym = str(g("lVal18AFC", "symbol", "sym", "lVal18", "l18") or "").strip()
+                name = str(g("lVal30", "name") or sym).strip()
+                if not sym or not is_stock_symbol(sym, name):
+                    continue  # فقط سهام؛ بلوکی صندوق‌ها نمایش داده نمی‌شود
+                code = str(g("insCode") or "").strip()
+                d_even = int(num(g("dEven")))
+                qty = num(g("qTitTran", "qTotTran5J", "volume", "qty", "quantity", "tvol"))
+                if qty <= 0:
+                    continue
+                price = num(g("pTran", "price", "pClosing", "pDrCotVal", "last", "pl", "pc"))
+                val = num(g("value", "qTotCap", "tval", "val"))
+                if val <= 0 and price > 0:
+                    val = qty * price
+                if val > 0 and price <= 0:
+                    price = val / qty
+                if price <= 0 or val <= 0:
+                    continue  # ردیف بدون قیمت/ارزش معتبر نمایش داده نمی‌شود
+                key = f"{code or sym}|{d_even}|{int(qty)}|{int(round(val))}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append({"sym": sym, "name": name, "code": code, "dEven": d_even,
+                             "qty": qty, "price": price, "val_rials": val,
+                             "primary": key, "raw": it})
         except Exception as e:
             errors.append(f"net:{type(e).__name__}")
             continue
     if rows:
         return True, "ok", rows
+    if got_any:
+        return True, "در حال حاضر معامله بلوکی سهمی ثبت نشده", []
     return False, "منبع معاملات بلوکی در دسترس نیست (" + "، ".join(sorted(set(errors))[:3]) + ")", []
 
 
@@ -960,6 +1017,7 @@ def demo_tick():
                 left = max(0, int(st["initial"] * max(0.0, 1 - age * 0.11)))
                 if left > 0:
                     last = pmin; ask_p = pmin; ask_q = left; queue = "sell"; qvol = left; qp = pmin
+                    bid_p = max(1, pmin - 1); bid_q = 0
                 else:
                     st["initial"] = None
             elif idx in (4, 5):  # صف خرید در حال ریختن (چرخه‌ای برای نمایش)
@@ -970,6 +1028,7 @@ def demo_tick():
                 left = max(0, int(st["initial"] * max(0.0, 1 - age * 0.11)))
                 if left > 0:
                     last = pmax; bid_p = pmax; bid_q = left; queue = "buy"; qvol = left; qp = pmax
+                    ask_p = pmax + 1; ask_q = 0
                 else:
                     st["initial"] = None
             # حجم جهشی برای نماد ۶
@@ -1005,7 +1064,7 @@ def demo_tick():
                 code = str(10000000000000000 + idx)
                 qty = 8_000_000 + j * 3_000_000
                 pr = round(DEMO_STATE["prices"].get(code, 5000) * 0.97)
-                blocks.append({"sym": sym, "name": name, "qty": qty, "price": pr,
+                blocks.append({"sym": sym, "name": name, "code": code, "qty": qty, "price": pr,
                                "val_rials": qty * pr, "val_hamt": round(qty * pr / HAMT, 2),
                                "time": now_tehran().strftime("%H:%M:%S"),
                                "primary": f"demo-{tick}-{j}"})
@@ -1299,9 +1358,10 @@ def process_snapshot(rows, ct_map, blocks=None):
         q = r["queue"]
         qv = r["qvol"]
         # نگهداری تاریخچهٔ صف
-        if q:
-            dq = QHIST.setdefault(code, deque(maxlen=120))
-            dq.append((t, qv, r["qprice"], q, r["last"]))
+        if q and qv > 0:
+            # نمونه: (زمان، حجم صف، قیمت صف، نوع، آخرین قیمت، حجم معاملات روز)
+            dq = QHIST.setdefault(code, deque(maxlen=160))
+            dq.append((t, qv, r["qprice"], q, r["last"], r["vol"]))
             old = None
             for item in dq:
                 if t - item[0] >= cfg["queue_window"]:
@@ -1309,6 +1369,7 @@ def process_snapshot(rows, ct_map, blocks=None):
                 else:
                     break
             drop = None
+            absorbed = 0.0
             if old and old[3] == q and old[2] > 0 and qv < old[1]:
                 drop = 1 - qv / old[1]
                 absorbed = (old[1] - qv) * r["qprice"]
@@ -1321,35 +1382,39 @@ def process_snapshot(rows, ct_map, blocks=None):
                             msg = f"صف خرید {sym} در حال ریختن است؛ {round(drop * 100)}٪ از صف در {cfg['queue_window']} ثانیه کم شد ({absorbed / HAMT:.2f} همت)"
                         add_alert(kind, sym, name, code, msg,
                                   data={"drop_pct": round(drop * 100, 1), "absorbed_hamt": round(absorbed / HAMT, 2),
-                                        "queue_left_m": round(qv / 1e6, 1), "price": r["last"]})
+                                        "queue_left_m": round(qv / 1e6, 1), "price": r["last"],
+                                        "window_s": cfg["queue_window"]})
+            dropping = bool(drop is not None and drop * 100 >= cfg["queue_drop_pct"] and absorbed / HAMT >= cfg["queue_min_hamt"])
             rec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
                    "qvol_m": round(qv / 1e6, 2), "qval_hamt": round(qv * r["qprice"] / HAMT, 3),
                    "drop": round(drop * 100, 1) if drop is not None else None,
-                   "qprice": r["qprice"]}
+                   "dropping": dropping, "qprice": r["qprice"]}
             (sell_list if q == "sell" else buy_list).append(rec)
         else:
-            # اگر قبلاً صف بود و الان نیست (جمع شد)
+            # اگر قبلاً صف بود و الان نیست: فقط وقتی «جمع شد» اعلام می‌شود که واقعاً معامله انجام شده باشد
+            # (حجم روز به‌اندازهٔ قابل قبولی بالا رفته و دفتر سفارش هم موجود است) تا قطعی داده هشدار الکی نسازد.
             dq = QHIST.get(code)
             if dq:
-                # آخرین نمونهٔ صف در ۹۰ ثانیهٔ اخیر
                 last_q = None
                 for item in reversed(dq):
                     if t - item[0] <= 120:
                         last_q = item
                         break
-                if last_q and last_q[1] > 0:
+                if last_q and last_q[1] > 0 and r.get("has_book"):
                     absorbed = last_q[1] * last_q[2]
+                    vol_added = r["vol"] - last_q[5]
                     kind = "sell_collect" if last_q[3] == "sell" else "buy_collapse"
-                    if cfg["alert_queue"] and absorbed / HAMT >= cfg["queue_min_hamt"]:
+                    real_trade = vol_added >= max(last_q[1] * 0.2, 1)
+                    if cfg["alert_queue"] and absorbed / HAMT >= cfg["queue_min_hamt"] and real_trade:
                         if cooldown_ok((code, kind), 480):
-                            old_ago = time.time() - last_q[0]
-                            if old_ago < 120:
-                                if last_q[3] == "sell":
-                                    msg = f"صف فروش {sym} جمع شد؛ حدود {absorbed / HAMT:.2f} همت صف برداشته شد (آخرین صف: {last_q[1] / 1e6:.1f} م سهم)"
-                                else:
-                                    msg = f"صف خرید {sym} ریخت؛ حدود {absorbed / HAMT:.2f} همت صف برداشته شد (آخرین صف: {last_q[1] / 1e6:.1f} م سهم)"
-                                add_alert(kind, sym, name, code, msg,
-                                          data={"absorbed_hamt": round(absorbed / HAMT, 2), "price": last_q[2]})
+                            if last_q[3] == "sell":
+                                msg = f"صف فروش {sym} جمع شد؛ حدود {absorbed / HAMT:.2f} همت صف برداشته شد (آخرین صف: {last_q[1] / 1e6:.1f} م سهم)"
+                            else:
+                                msg = f"صف خرید {sym} ریخت؛ حدود {absorbed / HAMT:.2f} همت صف برداشته شد (آخرین صف: {last_q[1] / 1e6:.1f} م سهم)"
+                            add_alert(kind, sym, name, code, msg,
+                                      data={"absorbed_hamt": round(absorbed / HAMT, 2), "price": last_q[2],
+                                            "last_queue_m": round(last_q[1] / 1e6, 1),
+                                            "vol_added_m": round(vol_added / 1e6, 1)})
                 dq.clear()
         # پول حقیقی
         net_h = r["net_i_hamt"]
@@ -1380,9 +1445,9 @@ def process_snapshot(rows, ct_map, blocks=None):
                     "net_hamt": net_h, "delta_hamt": round(delta, 2) if delta is not None else None,
                     "ratio": r["ratio_i"], "bi_v": r["bi_v"], "si_v": r["si_v"]}
             smart_rows.append(srec)
-            if net_h >= 0:
+            if net_h > 0:
                 smart_in.append(srec)
-            else:
+            elif net_h < 0:
                 smart_out.append(srec)
         # جهش حجم — مستقل از دادهٔ حقیقی/حقوقی (فقط به حجم روز و تاریخچه نیاز دارد)
         avg = avgs.get(code)
@@ -1425,6 +1490,10 @@ def process_snapshot(rows, ct_map, blocks=None):
     smart_in.sort(key=lambda x: -x["net_hamt"])
     smart_out.sort(key=lambda x: x["net_hamt"])
     vol_rows.sort(key=lambda x: -x["ratio"])
+    pos_changes = [num(r.get("d")) for r in rows if r.get("d") is not None and num(r.get("d")) > 0]
+    neg_changes = [num(r.get("d")) for r in rows if r.get("d") is not None and num(r.get("d")) < 0]
+    pos_avg = round(sum(pos_changes) / len(pos_changes), 2) if pos_changes else None
+    neg_avg = round(sum(neg_changes) / len(neg_changes), 2) if neg_changes else None
     cur_de = max([int(r.get("dEven") or 0) for r in rows] or [0])
     merged_day = dict(day_snap)
     for code, prev in old_day.items():
@@ -1450,6 +1519,8 @@ def process_snapshot(rows, ct_map, blocks=None):
                        "smart_in": sum(1 for s in smart_rows if s["net_hamt"] > 0),
                        "smart_out": sum(1 for s in smart_rows if s["net_hamt"] < 0),
                        "vol_spike": sum(1 for v in vol_rows if v["ratio"] >= cfg_effective()["vol_mult"]),
+                       "pos": len(pos_changes), "neg": len(neg_changes),
+                       "pos_avg": pos_avg, "neg_avg": neg_avg,
                        "ct": sum(1 for s in smart_rows)},
         })
     if blocks is not None:
@@ -1466,8 +1537,12 @@ def save_blocks(rows):
     de = day_even()
     with db() as con:
         for r in rows:
+            sym = str(r.get("sym") or "").strip()
+            name = str(r.get("name") or sym).strip()
+            if not is_stock_symbol(sym, name):
+                continue  # فقط معاملات بلوکی سهام
             key = r.get("primary") or hashlib.sha1(
-                (str(r.get("sym")) + str(r.get("qty")) + str(r.get("price")) + str(r.get("time", ""))).encode()).hexdigest()
+                (str(sym) + str(r.get("qty")) + str(r.get("price")) + str(r.get("time", ""))).encode()).hexdigest()
             cur = con.execute("SELECT 1 FROM blocks WHERE h=?", (key,)).fetchone()
             if cur:
                 continue
@@ -1479,8 +1554,8 @@ def save_blocks(rows):
                 pr = val / num(r.get("qty"))
             if val <= 0 or pr <= 0:
                 continue  # عدد ناقص/صفر در جدول بلوکی نمایش داده نمی‌شود
-            rec = {"sym": r.get("sym", ""), "name": r.get("name", ""), "qty": num(r.get("qty")),
-                   "price": pr, "val_hamt": round(val / HAMT, 3),
+            rec = {"sym": sym, "name": name, "code": r.get("code", ""), "qty": num(r.get("qty")),
+                   "price": pr, "val_hamt": round(val / HAMT, 3), "dEven": r.get("dEven", 0),
                    "time": datetime.now(TZ_TEHRAN).strftime("%H:%M:%S"), "ts": time.time()}
             con.execute("INSERT INTO blocks(h,ts,day,data) VALUES(?,?,?,?)",
                         (key, time.time(), de, json.dumps({"primary": key, "raw": r.get("raw")}, ensure_ascii=False)))
@@ -1517,10 +1592,11 @@ def block_loop():
                 new_b = save_blocks(b_rows)
                 if new_b:
                     for nb in new_b:
-                        if CFG.get("alert_block", True) and cooldown_ok(("block", nb["sym"]), 300):
-                            add_alert("block", nb["sym"], nb["name"], "",
-                                      f"معامله بلوکی {nb['sym']}: {nb['qty'] / 1e6:.2f} م سهم به ارزش {nb['val_hamt']:.2f} همت",
-                                      data=nb)
+                        if CFG.get("alert_block", True) and cooldown_ok(("block", nb["sym"] + str(nb.get("dEven", ""))), 300):
+                            add_alert("block", nb["sym"], nb["name"], nb.get("code", ""),
+                                      f"معامله بلوکی {nb['sym']}: {nb['qty'] / 1e6:.2f} م سهم به قیمت {nb['price']:,.0f} ریال به ارزش {nb['val_hamt']:.2f} همت",
+                                      data={"qty": nb["qty"], "price": nb["price"], "val_hamt": nb["val_hamt"],
+                                            "sym": nb["sym"], "name": nb["name"], "code": nb.get("code", "")})
                     with db() as con:
                         rws = con.execute("SELECT data FROM blocks ORDER BY ts DESC LIMIT 60").fetchall()
                     parsed = []
@@ -1535,7 +1611,11 @@ def block_loop():
                                     pr = val / num(raw.get("qty"))
                                 if val <= 0 or pr <= 0:
                                     continue
-                                parsed.append({"sym": raw.get("sym", ""), "name": raw.get("name", ""),
+                                rsym = raw.get("sym", ""); rname = raw.get("name", "")
+                                if not is_stock_symbol(rsym, rname):
+                                    continue
+                                parsed.append({"sym": rsym, "name": rname,
+                                               "code": raw.get("code", ""),
                                                "qty": num(raw.get("qty")), "price": pr,
                                                "val_hamt": round(val / HAMT, 3),
                                                "time": "", "ts": 0})
@@ -1768,18 +1848,8 @@ def merged_series():
                 else:
                     rows.append([de, close, vol, val, yest, hi or close, lo or close])
                     live_today = True
-        if not (live_today and d.get("ct") and d.get("net_i_val") is not None):
-            continue
-        crows = list(cth.get(code) or [])
-        cth[code] = crows
-        net_val = num(d.get("net_i_val"))
-        net_vol = num(d.get("net_i_vol"))
-        # ردیف امروز (روز معاملاتی جاری) با دادهٔ زنده به‌روز می‌شود؛ در روز تعطیل ردیف رسمی آخرین روز دست‌نخورده می‌ماند
-        if crows and int(num(crows[-1][0])) == de:
-            if de == int(now_tehran().strftime("%Y%m%d")) and net_val != 0:
-                crows[-1] = [de, net_val, net_vol]
-        elif not crows or int(num(crows[-1][0])) < de:
-            crows.append([de, net_val, net_vol])
+    # تاریخچهٔ حقیقی/حقوقی دست‌نخورده می‌ماند؛ امروز فقط در _tops_compute و symbol_detail
+    # با پرچم «تخمینی» از اسنپ‌شات زنده اضافه می‌شود تا با مقدار رسمی TSETMC قاطی نشود.
     return hist, cth, names
 
 
@@ -1973,10 +2043,24 @@ def _tops_compute(n):
                             win_ct.append(c)
                         if cd <= target:
                             covered = True
-            if covered and win_ct:
-                net = sum(num(c[1]) for c in win_ct) / HAMT
+            # ارزش پول حقیقی فقط از ردیف‌های دارای ارزش ریالی واقعی TSETMC؛ صفر جای عدد ساختگی نمی‌نشیند.
+            vals = [num(c[1]) for c in win_ct if c[1] is not None]
+            estimated = False
+            with LOCK:
+                dd = (STATE.get("day") or {}).get(code) or {}
+            live_ok = bool(dd and dd.get("ct") and dd.get("net_i_val") is not None
+                           and int(num(dd.get("dEven"))) == last_de and num(dd.get("vol")) > 0)
+            has_exact_last = any(int(num(c[0])) == last_de and c[1] is not None for c in win_ct)
+            if live_ok and not has_exact_last:
+                # امروز هنوز در تاریخچهٔ رسمی نیامده؛ از حجم حقیقی × میانگین قیمت روز (تخمینی و علامت‌دار)
+                vals.append(num(dd.get("net_i_val")))
+                estimated = True
+                covered = True
+            if covered and vals:
+                net = sum(vals) / HAMT
                 rec = {"code": code, "sym": sym, "name": name, "net_hamt": round(net, 3),
-                       "price": num(last[1]), "ret": round(ret, 2) if ret is not None else None}
+                       "price": num(last[1]), "ret": round(ret, 2) if ret is not None else None,
+                       "estimated": estimated}
                 if net >= 0:
                     out["inflow"].append(rec)
                 else:
@@ -2185,6 +2269,7 @@ def ind_record(bars, price):
     closes = [b[1] for b in bars]
     n = len(closes)
     r = rsi_calc(closes, 14)
+    r_prev = rsi_calc(closes[:-1], 14) if len(closes) > 16 else None
     m = macd_calc(closes)
     adx = adx_calc(bars, 14)
     mfi = mfi_calc(bars, 14)
@@ -2211,46 +2296,56 @@ def ind_record(bars, price):
             ema_align = "صعودی" if c > e20 > e50 else ("نزولی" if c < e20 < e50 else "مختلط")
     else:
         ema_align = "—"
+    # امتیاز روند متقارن: هر نشانه صعودی وزن مثبت و همان نشانه نزولی وزن منفی دارد.
+    # (قبلاً «نبود نشانهٔ نزولی» مثبت حساب می‌شد و تقریباً همهٔ سهم‌ها صعودی می‌شدند.)
     raw = 0; maxv = 0
-    if e200:
-        maxv += 2; raw += 2 if c > e200 else -2
+    # ۱) جایگاه قیمت نسبت به میانگین بلندمدت (وزن ۲)
+    ref_long = e200 if e200 else e50
+    if ref_long:
+        maxv += 2
+        raw += 2 if c > ref_long else -2
+    # ۲) ساختار میانگین‌های متحرک
     if e20 and e50:
         maxv += 1; raw += 1 if e20 > e50 else -1
-        if e200:
-            maxv += 1; raw += 1 if e50 > e200 else -1
+    if e50 and e200:
+        maxv += 1; raw += 1 if e50 > e200 else -1
+    if e20:
+        maxv += 1; raw += 1 if c > e20 else -1
+    # ۳) مکدی: جهت هیستوگرام و شتاب آن
+    if m:
+        maxv += 2
+        raw += 1 if m["hist"] > 0 else -1
+        raw += 1 if m["turn_up"] else -1
+    # ۴) قدرت روند (ADX): بدون روند فعال، امتیاز صفر (نه مثبت نه منفی)
     if adx:
         maxv += 2
         if adx["adx"] >= 20:
             raw += 2 if adx["plus"] > adx["minus"] else -2
-    if m:
-        maxv += 1; raw += 1 if m["hist"] > 0 else -1
-    if mfi is not None:
-        maxv += 1; raw += 1 if mfi >= 50 else -1
+    # ۵) RSI فقط در جهت روند (اشباع خرید نشانهٔ صعود اضافه نیست)
     if r is not None:
         maxv += 1
-        if 50 <= r <= 70:
+        if 55 <= r <= 80:
             raw += 1
-        elif 45 <= r < 50 or 70 < r <= 80:
-            pass  # میانه یا اشباع خرید: نشانهٔ روند تازه نیست
-        elif 30 < r < 45 or r > 80:
+        elif r > 80:
+            raw += 0
+        elif r <= 45:
             raw -= 1
     score = int(round(50 + (raw / maxv * 50))) if maxv else 50
-    strong_up_ok = bool(adx and adx["adx"] >= 25 and adx["plus"] > adx["minus"]
-                        and r is not None and 50 <= r <= 72)
-    strong_dn_ok = bool(adx and adx["adx"] >= 25 and adx["minus"] > adx["plus"]
-                        and r is not None and r < 50)
-    if score >= 75 and not strong_up_ok:
+    adx_strong = bool(adx and adx["adx"] >= 25)
+    if score >= 72 and adx_strong and adx["plus"] > adx["minus"]:
+        trend = "صعودی قوی"
+    elif score >= 60:
         trend = "صعودی"
-    elif score >= 58:
-        trend = "صعودی"
-    elif score <= 25 and not strong_dn_ok:
-        trend = "نزولی"
-    elif score <= 42:
+    elif score <= 28 and adx_strong and adx["minus"] > adx["plus"]:
+        trend = "نزولی قوی"
+    elif score <= 40:
         trend = "نزولی"
     else:
         trend = "خنثی"
     return {
-        "rsi": round(r, 1) if r is not None else None, "zone": zone_of(r, m),
+        "rsi": round(r, 1) if r is not None else None,
+        "rsi_prev": round(r_prev, 1) if r_prev is not None else None,
+        "zone": zone_of(r, m),
         "macd": round(m["macd"], 2) if m else None,
         "signal": round(m["signal"], 2) if m else None,
         "hist": round(m["hist"], 2) if m else None,
@@ -2317,6 +2412,55 @@ def weekly_closes(rows, events=None):
     return [b[1] for b in weekly_bars(rows, events)]
 
 
+def _greg_to_jalali(gy, gm, gd):
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = gy + 1 if gm > 2 else gy
+    days = 355666 + (365 * gy) + ((gy2 + 3) // 4) - ((gy2 + 99) // 100) + ((gy2 + 399) // 400) + gd + g_d_m[gm - 1]
+    jy = -1595 + (33 * (days // 12053))
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + (days // 31)
+    else:
+        jm = 7 + ((days - 186) // 30)
+    return jy, jm
+
+
+def monthly_bars(rows, events=None):
+    """کندل‌های ماهانه بر اساس ماه تقویمی ایران (جلالی)."""
+    bars = adj_bars(rows, events)
+    out = []
+    cur_key = None
+    cur = None
+    for b in bars:
+        try:
+            de = int(b[0])
+            dt = datetime.strptime(str(de), "%Y%m%d").date()
+            jy, jm = _greg_to_jalali(dt.year, dt.month, dt.day)
+        except Exception:
+            continue
+        key = (jy, jm)
+        if key != cur_key:
+            if cur is not None:
+                out.append(cur)
+            cur = [de, b[1], b[2], b[3], b[4], b[5]]
+            cur_key = key
+        else:
+            cur[0] = de
+            cur[1] = b[1]
+            cur[2] = max(cur[2], b[2])
+            cur[3] = min(cur[3], b[3])
+            cur[4] += b[4]
+            cur[5] += b[5]
+    if cur is not None:
+        out.append(cur)
+    return out
+
+
 def _ind_refresh(ver):
     try:
         res = _indicators_compute()
@@ -2351,10 +2495,19 @@ def indicators_all():
     return res
 
 
+def _slim(r):
+    return {"code": r["code"], "sym": r["sym"], "name": r["name"], "price": r["price"],
+            "chg": r.get("chg"), "rsi": r.get("rsi"), "rsi_prev": r.get("rsi_prev"),
+            "zone": r.get("zone"), "trend": r.get("trend"), "score": r.get("score")}
+
+
 def _indicators_compute():
     hist, cth, names = merged_series()
     adjs = load_adj_all()
     daily, weekly = [], []
+    rsi_daily_low, rsi_weekly_turn, rsi_monthly_turn = [], [], []
+    rsi_counts = {"oversold": 0, "low": 0, "neutral": 0, "up": 0, "overbought": 0}
+    m_low = m_turn = 0
     for code, rows in hist.items():
         if not rows or len(rows) < 20:
             continue
@@ -2364,18 +2517,60 @@ def _indicators_compute():
             continue
         sym, name = names.get(code, (code, code))
         price = bars[-1][1]
+        chg = round((bars[-1][1] / bars[-2][1] - 1) * 100, 2) if (len(bars) >= 2 and bars[-2][1] > 0) else None
         rec = ind_record(bars, price)
-        rec.update(code=code, sym=sym, name=name)
+        rec.update(code=code, sym=sym, name=name, chg=chg)
         daily.append(rec)
+        r = rec.get("rsi")
+        if r is not None:
+            if r <= 30:
+                rsi_counts["oversold"] += 1
+                rsi_daily_low.append(_slim(rec))
+            elif r < 45:
+                rsi_counts["low"] += 1
+            elif r < 55:
+                rsi_counts["neutral"] += 1
+            elif r < 70:
+                rsi_counts["up"] += 1
+            else:
+                rsi_counts["overbought"] += 1
         wb = weekly_bars(rows, ev)
         if len(wb) >= 20:
             wrec = ind_record(wb, price)
-            wrec.update(code=code, sym=sym, name=name)
+            wrec.update(code=code, sym=sym, name=name, chg=chg)
             weekly.append(wrec)
+            wr = wrec.get("rsi"); wp = wrec.get("rsi_prev")
+            # RSI هفتگی پایین (زیر ۴۰) که نسبت به هفتهٔ قبل رو به بالا برگشته است
+            if wr is not None and wp is not None and wr <= 40 and wr > wp:
+                rsi_weekly_turn.append(_slim(wrec))
+        mb = monthly_bars(rows, ev)
+        if len(mb) >= 16:
+            mrec = ind_record(mb, price)
+            mrec.update(code=code, sym=sym, name=name, chg=chg)
+            mr = mrec.get("rsi"); mp = mrec.get("rsi_prev")
+            if mr is not None and mr <= 35:
+                m_low += 1
+            # RSI ماهانه پایین (زیر ۴۵) که نسبت به ماه قبل رو به بالا برگشته است
+            if mr is not None and mp is not None and mr <= 45 and mr > mp:
+                m_turn += 1
+                rsi_monthly_turn.append(_slim(mrec))
     daily.sort(key=lambda x: (-x["score"], -(x["rsi"] if x["rsi"] is not None else -1)))
     weekly.sort(key=lambda x: (-x["score"], -(x["rsi"] if x["rsi"] is not None else -1)))
+    rsi_daily_low.sort(key=lambda x: x["rsi"])
+    rsi_daily_lowest = sorted([_slim(x) for x in daily if x.get("rsi") is not None], key=lambda x: x["rsi"])[:15]
+    rsi_weekly_turn.sort(key=lambda x: x["rsi"])
+    rsi_weekly_lowest = sorted([_slim(x) for x in weekly if x.get("rsi") is not None], key=lambda x: x["rsi"])[:15]
+    rsi_monthly_turn.sort(key=lambda x: x["rsi"])
+    trend_counts = {}
+    for t in ("صعودی قوی", "صعودی", "خنثی", "نزولی", "نزولی قوی"):
+        trend_counts[t] = sum(1 for x in daily if x.get("trend") == t)
     return {"daily": daily, "weekly": weekly, "updated": now_tehran().strftime("%H:%M:%S"),
-            "hist_count": len(hist), "prep": prep_public()}
+            "hist_count": len(hist), "prep": prep_public(),
+            "trend_counts": trend_counts, "rsi_counts": rsi_counts,
+            "rsi": {"daily_low": rsi_daily_low[:80], "daily_lowest": rsi_daily_lowest,
+                    "weekly_turn": rsi_weekly_turn[:80], "weekly_lowest": rsi_weekly_lowest,
+                    "monthly_turn": rsi_monthly_turn[:80], "monthly_low": m_low,
+                    "monthly_turn_count": m_turn}}
 
 
 def fetch_closing_info(code):
@@ -2442,7 +2637,11 @@ def symbol_detail(code):
         dd = (STATE.get("day") or {}).get(code)
         if dd and dd.get("ct"):
             net_today = dd.get("net_i_hamt")
-    ct_by_day = {int(r[0]): num(r[1]) for r in crows}
+    ct_by_day = {int(r[0]): num(r[1]) for r in crows if r[1] is not None}
+    with LOCK:
+        dd = (STATE.get("day") or {}).get(code) or {}
+    if dd.get("ct") and dd.get("net_i_val") is not None and int(num(dd.get("dEven"))) > 0:
+        ct_by_day[int(num(dd.get("dEven")))] = num(dd.get("net_i_val"))
     last_rows = []
     for r in rows[-12:]:
         last_rows.append({"d": int(r[0]), "close": num(r[1]), "vol_m": round(num(r[2]) / 1e6, 2),
@@ -2482,6 +2681,8 @@ def alerts_from_db(limit=200):
                 dd = json.loads(data) if data else {}
             except Exception:
                 dd = {}
+            if kind == "block" and not is_stock_symbol(sym, name):
+                continue  # هشدار بلوکی صندوق/اوراق نمایش داده نمی‌شود
             out.append({"id": aid, "ts": ts,
                         "time": datetime.fromtimestamp(ts, TZ_TEHRAN).strftime("%H:%M:%S"),
                         "day": de, "kind": kind, "sym": sym, "name": name, "code": code,
@@ -2496,7 +2697,8 @@ def live_payload(since=0):
         st = {k: STATE.get(k) for k in ("status", "last_update", "market_open", "stocks", "counts",
                                         "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
                                         "blocks", "block_status", "source")}
-        st["alerts_recent"] = [a for a in STATE.get("alerts_recent", []) if a["id"] > since][:30] if since else STATE.get("alerts_recent", [])[:50]
+        rec = [a for a in STATE.get("alerts_recent", []) if a.get("kind") != "block" or is_stock_symbol(a.get("sym"), a.get("name"))]
+        st["alerts_recent"] = [a for a in rec if a["id"] > since][:30] if since else rec[:50]
         st["max_alert_id"] = STATE.get("max_alert_id", 0)
         st["day_ready"] = len(STATE.get("day") or {})
     st["now"] = now_tehran().strftime("%H:%M:%S")
@@ -2506,6 +2708,32 @@ def live_payload(since=0):
     st["cfg"] = cfg_effective()
     st["band"] = "باز" if st["market_open"] else "بسته"
     return st
+
+
+def scan_list(kind):
+    """فهرست کامل نمادها برای کادرهای صفحهٔ زنده (کلیک روی هر کادر)."""
+    with LOCK:
+        day = list((STATE.get("day") or {}).values())
+        st = {k: list(STATE.get(k) or []) for k in ("sell_queues", "buy_queues", "smart_in", "smart_out", "volume")}
+    def base(d):
+        return {"code": d.get("code", ""), "sym": d.get("sym", ""), "name": d.get("name", ""),
+                "price": num(d.get("price")), "d": d.get("d"),
+                "vol_m": round(num(d.get("vol")) / 1e6, 1), "val_hamt": round(num(d.get("val")) / HAMT, 2)}
+    if kind in ("sell", "buy"):
+        return st["sell_queues" if kind == "sell" else "buy_queues"]
+    if kind in ("smart_in", "smart_out", "vol"):
+        key = {"smart_in": "smart_in", "smart_out": "smart_out", "vol": "volume"}[kind]
+        return st[key]
+    rows = [base(d) for d in day if isinstance(d, dict) and d.get("sym")]
+    if kind == "pos":
+        rows = [r for r in rows if r["d"] is not None and num(r["d"]) > 0]
+        rows.sort(key=lambda x: -num(x["d"]))
+    elif kind == "neg":
+        rows = [r for r in rows if r["d"] is not None and num(r["d"]) < 0]
+        rows.sort(key=lambda x: num(x["d"]))
+    else:
+        rows.sort(key=lambda x: -num(x["val_hamt"]))
+    return rows
 
 
 def run_diag():
@@ -2599,6 +2827,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(det)
                 else:
                     self._json({"error": "نماد پیدا نشد یا تاریخچه‌اش آماده نیست"}, 404)
+            elif path.startswith("/api/scan/"):
+                kind = path.rsplit("/", 1)[-1]
+                if kind not in ("stocks", "pos", "neg", "sell", "buy", "smart_in", "smart_out", "vol"):
+                    self._json({"error": "not found"}, 404)
+                else:
+                    self._json({"kind": kind, "items": scan_list(kind)})
             elif path == "/api/diag":
                 self._json(run_diag())
             else:
