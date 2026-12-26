@@ -221,7 +221,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۱۲</span>
+  <span id="verBadge" class="pill">نسخه ۱۳</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -387,7 +387,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "12";
+const PAGE_VER = "13";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -783,8 +783,9 @@ function renderHeader() {
       : "دریافت تاریخچه: در حال گرفتن فهرست نمادها…";
     pfill.style.width = (ptotal > 0 ? Math.min(100, Math.round(pdone * 100 / ptotal)) : 0) + "%";
   } else if (prep.status === "done") {
-    pst.textContent = "دریافت تاریخچه: " + faNum(ptotal) + " از " + faNum(ptotal) + " نماد — تمام شد";
-    pfill.style.width = "100%";
+    const okh = Number(prep.ok_hist || ptotal);
+    pst.textContent = "دریافت تاریخچه: " + faNum(okh) + " از " + faNum(ptotal) + " نماد" + (okh < ptotal ? " — بعضی نمادها تاریخچه نگرفتند" : " — تمام شد");
+    pfill.style.width = (ptotal > 0 ? Math.min(100, Math.round(okh * 100 / ptotal)) : 100) + "%";
   } else if (prep.status === "error") {
     pst.textContent = "دریافت تاریخچه ناموفق بود" + (ptotal > 0 ? " — " + faNum(pdone) + " از " + faNum(ptotal) + " نماد" : "") + (prep.msg ? " — " + prep.msg : "");
     pfill.style.width = (ptotal > 0 ? Math.min(100, Math.round(pdone * 100 / ptotal)) : 0) + "%";

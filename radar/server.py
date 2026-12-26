@@ -43,7 +43,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "12"
+APP_VER = "13"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -135,16 +135,19 @@ LIVE_SNAP = [None]  # آخرین نسخهٔ آمادهٔ STATE برای وقتی
 TRADE_DAY = {"day": 0, "ts": 0.0}  # تاریخ واقعی روز معاملاتی از TSETMC (کش کوتاه)
 QHIST = {}          # code -> deque[(ts, queue_vol, queue_price, kind)]
 FLOWHIST = {}       # code -> deque[(ts, net_hamt)]
+HIST_STATE = {"loaded": False, "saved": 0.0}
+CT_MODES = {"live_all": False, "old_ok": False, "old_last": 0.0}   # وضعیت ClientTypeAll زنده (نسخهٔ قدیمی)
+CT_TS = {}          # code -> زمان آخرین دریافت زندهٔ حقیقی/حقوقی همان نماد
 COOL = {}           # (code, kind) -> ts
 VOL_ALERTED = set() # (day_even, code)
 FLOW_ALERTED_DAY = set()
 UNIVERSE = {}       # code -> (sym, name)
-PREP_VER = "v4"      # رویدادهای رسمی تعدیل (افزایش سرمایه/سود نقدی) + فهرست کامل سهم‌ها → دریافت دوباره
+PREP_VER = "v5"      # نسخهٔ تازهٔ تاریخچه؛ با تغییر این مقدار تاریخچه یک بار دوباره از TSETMC خوانده می‌شود
 STOCK_ISIN_PREFIXES = ("IRO1", "IRO3", "IRO5", "IRO7")  # بورس، فرابورس، نوآفرین، بازار پایه
 PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0, "ok_adj": 0,
         "day": "", "msg": "", "started": None, "finished": None}
 PREP_RUNNING = [False]
-AVG_CACHE = {"day": "", "avg": {}}
+AVG_CACHE = {"day": "", "ver": None, "de": 0, "avg": {}}
 DATA_VER = [0]       # با هر به‌روزرسانی پایگاه‌دادهٔ تاریخچه زیاد می‌شود
 ROWS_CACHE = {"ver": -1, "hist": None, "names": None, "ct": None, "ctnames": None, "adj": None}
 TOPS_CACHE = {}       # n -> (ver, ts, result)
@@ -259,6 +262,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS blocks(h TEXT PRIMARY KEY, ts REAL, day INTEGER, data TEXT);
         CREATE TABLE IF NOT EXISTS signals(day INTEGER, kind TEXT, code TEXT, sym TEXT, name TEXT, ts REAL, score REAL, data TEXT,
             PRIMARY KEY(day, kind, code));
+        CREATE TABLE IF NOT EXISTS livehist(code TEXT PRIMARY KEY, day INTEGER, flow TEXT, qhist TEXT, ts REAL);
         """)
     try:
         with db() as con:
@@ -312,10 +316,10 @@ def save_cfg(new):
                 cfg[k] = dv
     cfg["queue_window"] = max(5, min(300, int(cfg["queue_window"])))
     cfg["smart_window"] = max(10, min(1800, int(cfg["smart_window"])))
-    cfg["queue_drop_pct"] = max(5.0, min(95.0, float(cfg["queue_drop_pct"])))
+    cfg["queue_drop_pct"] = max(1.0, min(95.0, float(cfg["queue_drop_pct"])))
     cfg["queue_min_hamt"] = max(0.0, float(cfg["queue_min_hamt"]))
-    cfg["smart_min_hamt"] = max(0.01, float(cfg["smart_min_hamt"]))
-    cfg["vol_mult"] = max(1.1, float(cfg["vol_mult"]))
+    cfg["smart_min_hamt"] = max(0.0, float(cfg["smart_min_hamt"]))
+    cfg["vol_mult"] = max(1.05, float(cfg["vol_mult"]))
     cfg["vol_min_hamt"] = max(0.0, float(cfg["vol_min_hamt"]))
     cfg["poll_interval"] = max(2, min(15, int(cfg["poll_interval"])))
     kv_set("settings", cfg)
@@ -499,9 +503,12 @@ def detect_queue(r):
     low = num(r.get("low")); high = num(r.get("high"))
     bid_p = num(r.get("bid_p")); bid_q = num(r.get("bid_q"))
     ask_p = num(r.get("ask_p")); ask_q = num(r.get("ask_q"))
-    if last <= 0 or yest <= 0 or pmin <= 0 or pmax <= 0 or pmin >= pmax:
+    if last <= 0 or pmin <= 0 or pmax <= 0 or pmin >= pmax:
         return None, 0.0, 0.0
-    if not (pmin <= yest * 1.001 and pmax >= yest * 0.999):
+    # دامنهٔ مجاز همیشه حول قیمت دیروز نیست (بازار پایه، نوسان بیشتر، سهم تازه)؛
+    # پس فقط کف و سقف خود TSETMC و بودن قیمت داخل آن‌ها مهم است.
+    tol_edge = max(pmin, pmax) * 0.001
+    if last < pmin - tol_edge or last > pmax + tol_edge:
         return None, 0.0, 0.0
     tol_lo = pmin * 0.0005
     if ask_p > 0 and ask_q >= 1 and abs(last - pmin) <= tol_lo and abs(ask_p - pmin) <= tol_lo:
@@ -523,7 +530,7 @@ def fetch_best_limits(code, timeout=4):
     return rows if isinstance(rows, list) else []
 
 
-def fill_missing_books(rows, limit=20):
+def fill_missing_books(rows, limit=30):
     """نمادهایی که روی کف/سقف مجاز هستند ولی دفتر سفارش‌شان از دیده‌بان نیامد را از BestLimits کامل می‌کند."""
     cand = []
     for r in rows or []:
@@ -531,9 +538,7 @@ def fill_missing_books(rows, limit=20):
             continue
         last = num(r.get("last")); yest = num(r.get("yest"))
         pmin = num(r.get("pmin")); pmax = num(r.get("pmax"))
-        if last <= 0 or yest <= 0 or pmin <= 0 or pmax <= 0 or pmin >= pmax:
-            continue
-        if not (pmin <= yest * 1.001 and pmax >= yest * 0.999):
+        if last <= 0 or pmin <= 0 or pmax <= 0 or pmin >= pmax:
             continue
         tol_lo = pmin * 0.0005; tol_hi = pmax * 0.0005
         if abs(last - pmin) <= tol_lo:
@@ -710,11 +715,25 @@ def fetch_watch_old(with_prices=False):
     return []
 
 
+def _ct_rec(it):
+    code = str(it.get("insCode") or "").strip()
+    if not code:
+        return None, None
+    return code, {
+        "bi_v": num(it.get("buy_I_Volume")), "si_v": num(it.get("sell_I_Volume")),
+        "bn_v": num(it.get("buy_N_Volume")), "sn_v": num(it.get("sell_N_Volume")),
+        "bi_c": num(it.get("buy_CountI")), "si_c": num(it.get("sell_CountI")),
+        "bn_c": num(it.get("buy_CountN")), "sn_c": num(it.get("sell_CountN")),
+    }
+
+
 def parse_ct_all(d):
     if isinstance(d, list):
         items = d
     elif isinstance(d, dict):
         items = (d.get("clientTypeAllDto") or d.get("clientType") or d.get("clientTypeAll") or [])
+        if isinstance(items, dict):
+            items = [items]
     else:
         items = []
     if not isinstance(items, list):
@@ -722,22 +741,115 @@ def parse_ct_all(d):
     out = {}
     for it in items:
         try:
-            code = str(it.get("insCode") or "").strip()
-            if not code:
+            if not isinstance(it, dict):
                 continue
-            out[code] = {
-                "bi_v": num(it.get("buy_I_Volume")), "si_v": num(it.get("sell_I_Volume")),
-                "bn_v": num(it.get("buy_N_Volume")), "sn_v": num(it.get("sell_N_Volume")),
-                "bi_c": num(it.get("buy_CountI")), "si_c": num(it.get("sell_CountI")),
-                "bn_c": num(it.get("buy_CountN")), "sn_c": num(it.get("sell_CountN")),
-            }
+            code, rec = _ct_rec(it)
+            if code:
+                out[code] = rec
         except Exception:
             continue
     return out
 
 
+def parse_ct_old(txt):
+    """ClientTypeAll نسخهٔ قدیمی (HTTP): ins_code,r_buy_c,l_buy_c,r_buy_v,l_buy_v,r_sell_c,l_sell_c,r_sell_v,l_sell_v;"""
+    out = {}
+    for row in (txt or "").replace("\r", "").strip().split(";"):
+        f = [x.strip() for x in row.split(",")]
+        if len(f) < 9 or not f[0]:
+            continue
+        code = f[0]
+        out[code] = {"bi_v": num(f[3]), "si_v": num(f[7]), "bn_v": num(f[4]), "sn_v": num(f[8]),
+                     "bi_c": num(f[1]), "si_c": num(f[5]), "bn_c": num(f[2]), "sn_c": num(f[6])}
+    return out
+
+
+def fetch_ct_all_old(timeout=6):
+    txt = get_text("http://old.tsetmc.com/tsev2/data/ClientTypeAll.aspx", timeout=timeout, retries=0)
+    return parse_ct_old(txt)
+
+
+def fetch_ct_live_one(code, timeout=4):
+    d = get_json(f"{CDN}/ClientType/GetClientType/{code}/1/0", timeout=timeout, retries=0)
+    out = parse_ct_all(d)
+    if not out and isinstance(d, dict):
+        it = d.get("clientType")
+        if isinstance(it, list):
+            it = it[0] if it else None
+        if isinstance(it, dict):
+            c, rec = _ct_rec(it)
+            if rec:
+                out[str(c or code)] = rec
+    return out
+
+
 def fetch_ct_all():
-    return parse_ct_all(get_json(CDN + "/ClientType/GetClientTypeAll", timeout=20))
+    """حقیقی/حقوقی همهٔ نمادها. در ساعات بازار اگر منبع زندهٔ قدیمی جواب بدهد همان؛ وگرنه CDN."""
+    now = time.time()
+    try_old = bool(market_hours()) and (CT_MODES.get("old_ok") or now - CT_MODES.get("old_last", 0) > 180)
+    if try_old:
+        CT_MODES["old_last"] = now
+        try:
+            old = fetch_ct_all_old()
+            if len(old) >= 30:
+                CT_MODES["old_ok"] = True
+                CT_MODES["live_all"] = True
+                return old
+        except Exception:
+            pass
+        CT_MODES["old_ok"] = False  # سه دقیقه دوباره امتحان نمی‌شود تا سرعت رادار کم نشود
+    CT_MODES["live_all"] = False
+    try:
+        ct = parse_ct_all(get_json(CDN + "/ClientType/GetClientTypeAll", timeout=20))
+        if ct:
+            return ct
+    except Exception:
+        pass
+    return {}
+
+
+def enrich_ct_live(items, ct, max_n=10, ttl=20.0):
+    """اگر منبع همهٔ نمادها زنده نبود، برای سهم‌های پرارزش همین لحظه GetClientType زنده بگیر."""
+    if not market_hours() or CT_MODES.get("live_all"):
+        return ct
+    now = time.time()
+    cand = []
+    for it in items or []:
+        try:
+            code = str(it.get("insCode") or "").strip()
+            if not code:
+                continue
+            cand.append((num(it.get("qtc") or it.get("tval")), code))
+        except Exception:
+            continue
+    cand.sort(reverse=True)
+    picked = []
+    for val, code in cand[:160]:
+        if now - CT_TS.get(code, 0) < ttl:
+            continue
+        picked.append(code)
+        if len(picked) >= max_n:
+            break
+    if not picked:
+        return ct
+
+    def one(code):
+        try:
+            return code, fetch_ct_live_one(code)
+        except Exception:
+            return code, None
+
+    try:
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            for code, got in ex.map(one, picked):
+                CT_TS[code] = time.time()
+                if got:
+                    cur = dict(ct.get(code) or {})
+                    cur.update(got.get(code) or {})
+                    ct[code] = cur
+    except Exception:
+        pass
+    return ct
 
 
 def universe_from_items(items):
@@ -1175,9 +1287,9 @@ def demo_tick():
 
 
 # ---------------------------------------------------------------- alert persistence
-def add_alert(kind, sym, name, code, msg, extra=None, data=None):
+def add_alert(kind, sym, name, code, msg, extra=None, data=None, day=None):
     ts = time.time()
-    de = day_even()
+    de = int(day) if day and int(day) > 19000000 else day_even()
     with db() as con:
         cur = con.execute("INSERT INTO alerts(ts,day,kind,sym,name,code,msg,data) VALUES(?,?,?,?,?,?,?,?)",
                           (ts, de, kind, sym, name, code, msg, json.dumps(data or {}, ensure_ascii=False)))
@@ -1192,10 +1304,10 @@ def add_alert(kind, sym, name, code, msg, extra=None, data=None):
     return alert
 
 
-def record_signal(kind, sym, name, code, data, score):
-    """بهترین رویداد روز برای هر نماد را با آستانهٔ کف ذخیره می‌کند؛ کادرها با تنظیمات فعلی فیلتر می‌شوند."""
+def record_signal(kind, sym, name, code, data, score, day=None):
+    """بهترین رویداد روز برای هر نماد را ذخیره می‌کند؛ کادرها با تنظیمات فعلی فیلتر می‌شوند."""
     ts = time.time()
-    de = day_even()
+    de = int(day) if day and int(day) > 19000000 else day_even()
     try:
         with db() as con:
             con.execute(
@@ -1414,6 +1526,62 @@ def maybe_start_prefetch(force=False, auto=False):
 
 
 # ---------------------------------------------------------------- monitor
+def load_livehist(trade_day):
+    """تاریخچهٔ کوتاه پول حقیقی و صف را از پایگاه‌داده برمی‌گرداند تا با ری‌استارت سرور از دست نرود."""
+    if HIST_STATE["loaded"]:
+        return
+    HIST_STATE["loaded"] = True
+    now = time.time()
+    try:
+        with db() as con:
+            for code, day, flow, qh, ts in con.execute("SELECT code,day,flow,qhist,ts FROM livehist"):
+                if trade_day and int(day or 0) != int(trade_day):
+                    continue
+                age = now - (ts or 0)
+                if flow and age < 4 * 3600:
+                    try:
+                        for item in json.loads(flow):
+                            t0, v0 = float(item[0]), float(item[1])
+                            if now - t0 < 3 * 3600:
+                                FLOWHIST.setdefault(code, deque(maxlen=400)).append((t0, v0))
+                    except Exception:
+                        pass
+                if qh and age < 900:
+                    try:
+                        for item in json.loads(qh):
+                            if now - float(item[0]) < 900:
+                                QHIST.setdefault(code, deque(maxlen=160)).append(
+                                    (float(item[0]), float(item[1]), float(item[2]), item[3],
+                                     float(item[4]), float(item[5])))
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
+def save_livehist(trade_day, force=False):
+    now = time.time()
+    if not force and now - HIST_STATE["saved"] < 20:
+        return
+    HIST_STATE["saved"] = now
+    try:
+        with LOCK:
+            flow = {c: list(v)[-80:] for c, v in FLOWHIST.items() if v}
+            qh = {c: list(v)[-60:] for c, v in QHIST.items() if v}
+        codes = set(flow) | set(qh)
+        if not codes:
+            return
+        with db() as con:
+            for code in codes:
+                con.execute(
+                    "INSERT INTO livehist(code,day,flow,qhist,ts) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(code) DO UPDATE SET day=excluded.day, flow=excluded.flow, qhist=excluded.qhist, ts=excluded.ts",
+                    (code, int(trade_day or 0), json.dumps(flow.get(code) or []),
+                     json.dumps(qh.get(code) or []), now))
+    except Exception:
+        pass
+
+
 def process_snapshot(rows, ct_map, blocks=None):
     t = time.time()
     cfg = cfg_effective()
@@ -1422,6 +1590,9 @@ def process_snapshot(rows, ct_map, blocks=None):
         return
     with LOCK:
         old_day = dict(STATE.get("day") or {})
+    cur_de = max([int(r.get("dEven") or 0) for r in rows] or [0])
+    if cur_de > 19000000:
+        load_livehist(cur_de)
     # دادهٔ بعد از بازار ممکن است صفر/ناقص شود؛ مقدار معتبر همان روز را نگه دار
     for r in rows:
         prev = old_day.get(r["code"])
@@ -1465,7 +1636,7 @@ def process_snapshot(rows, ct_map, blocks=None):
             r.update(net_i_vol=r.get("net_i_vol", 0.0), net_i_val=(r.get("net_i_vol", 0.0) * avg),
                      net_i_hamt=round((r.get("net_i_vol", 0.0) * avg) / HAMT, 4), ct=False)
     # آستانه حجم از تاریخچه
-    avgs = get_avg30()
+    avgs = get_avg30(cur_de)
     sell_list, buy_list, smart_rows, vol_rows, smart_in, smart_out = [], [], [], [], [], []
     day_snap = {}
     for r in rows:
@@ -1478,36 +1649,41 @@ def process_snapshot(rows, ct_map, blocks=None):
             # نمونه: (زمان، حجم صف، قیمت صف، نوع، آخرین قیمت، حجم معاملات روز)
             dq = QHIST.setdefault(code, deque(maxlen=160))
             dq.append((t, qv, r["qprice"], q, r["last"], r["vol"]))
-            old = None
+            win = max(5.0, float(cfg["queue_window"]))
+            # مبنای پنجرهٔ لغزان: بیشترین حجم صف در همان نوع در بازهٔ پنجره
+            base = None
             for item in dq:
-                if t - item[0] >= cfg["queue_window"]:
-                    old = item
-                else:
-                    break
+                if t - item[0] <= win * 1.25 and item[3] == q:
+                    if base is None or item[1] > base[1]:
+                        base = item
             drop = None
             absorbed = 0.0
-            if old and old[3] == q and old[2] > 0 and qv < old[1]:
-                drop = 1 - qv / old[1]
-                absorbed = (old[1] - qv) * r["qprice"]
-                if drop * 100 >= 10 and absorbed / HAMT >= 0.0005:
-                    record_signal("sell_collect" if q == "sell" else "buy_collapse", sym, name, code,
+            ev_day = r.get("dEven") or de
+            if base and base[1] > qv > 0 and base[2] > 0:
+                drop = 1 - qv / base[1]
+                absorbed = (base[1] - qv) * r["qprice"]
+                if drop > 0 and absorbed > 0:
+                    kind0 = "sell_collect" if q == "sell" else "buy_collapse"
+                    record_signal(kind0, sym, name, code,
                                   {"drop_pct": round(drop * 100, 1), "absorbed_hamt": round(absorbed / HAMT, 4),
                                    "queue_left_m": round(qv / 1e6, 1), "price": r["last"],
                                    "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"],
-                                   "window_s": cfg["queue_window"]}, absorbed / HAMT)
-                if cfg["alert_queue"] and drop * 100 >= cfg["queue_drop_pct"] and absorbed / HAMT >= cfg["queue_min_hamt"]:
+                                   "window_s": int(win)}, absorbed / HAMT, day=ev_day)
+                if (cfg["alert_queue"] and drop * 100 >= cfg["queue_drop_pct"]
+                        and absorbed / HAMT >= cfg["queue_min_hamt"]):
                     kind = "sell_collect" if q == "sell" else "buy_collapse"
                     if cooldown_ok((code, kind), 480):
                         if q == "sell":
-                            msg = f"صف فروش {sym} در حال جمع شدن است؛ {round(drop * 100)}٪ از صف در {cfg['queue_window']} ثانیه جمع شد ({absorbed / HAMT:.2f} همت)"
+                            msg = f"صف فروش {sym} در حال جمع شدن است؛ {round(drop * 100)}٪ از صف در {int(win)} ثانیه جمع شد ({absorbed / HAMT:.2f} همت)"
                         else:
-                            msg = f"صف خرید {sym} در حال ریختن است؛ {round(drop * 100)}٪ از صف در {cfg['queue_window']} ثانیه کم شد ({absorbed / HAMT:.2f} همت)"
+                            msg = f"صف خرید {sym} در حال ریختن است؛ {round(drop * 100)}٪ از صف در {int(win)} ثانیه کم شد ({absorbed / HAMT:.2f} همت)"
                         add_alert(kind, sym, name, code, msg,
                                   data={"drop_pct": round(drop * 100, 1), "absorbed_hamt": round(absorbed / HAMT, 2),
                                         "queue_left_m": round(qv / 1e6, 1), "price": r["last"],
                                         "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"],
-                                        "window_s": cfg["queue_window"]})
-            dropping = bool(drop is not None and drop * 100 >= cfg["queue_drop_pct"] and absorbed / HAMT >= cfg["queue_min_hamt"])
+                                        "window_s": int(win)}, day=ev_day)
+            dropping = bool(drop is not None and drop * 100 >= cfg["queue_drop_pct"]
+                            and absorbed / HAMT >= cfg["queue_min_hamt"])
             rec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
                    "qvol_m": round(qv / 1e6, 2), "qval_hamt": round(qv * r["qprice"] / HAMT, 3),
                    "drop": round(drop * 100, 1) if drop is not None else None,
@@ -1515,26 +1691,27 @@ def process_snapshot(rows, ct_map, blocks=None):
             (sell_list if q == "sell" else buy_list).append(rec)
         else:
             # اگر قبلاً صف بود و الان نیست: فقط وقتی «جمع شد» اعلام می‌شود که واقعاً معامله انجام شده باشد
-            # (حجم روز به‌اندازهٔ قابل قبولی بالا رفته و دفتر سفارش هم موجود است) تا قطعی داده هشدار الکی نسازد.
+            # (حجم روز بالا رفته و دفتر سفارش هم موجود است) تا قطعی داده هشدار الکی نسازد.
             dq = QHIST.get(code)
             if dq:
                 last_q = None
                 for item in reversed(dq):
-                    if t - item[0] <= 120:
+                    if t - item[0] <= 300:
                         last_q = item
                         break
                 if last_q and last_q[1] > 0 and r.get("has_book"):
                     absorbed = last_q[1] * last_q[2]
                     vol_added = r["vol"] - last_q[5]
                     kind = "sell_collect" if last_q[3] == "sell" else "buy_collapse"
-                    real_trade = vol_added >= max(last_q[1] * 0.2, 1)
-                    if real_trade and absorbed / HAMT >= 0.0005:
+                    real_trade = vol_added >= max(last_q[1] * 0.05, 1)
+                    ev_day = r.get("dEven") or de
+                    if real_trade and absorbed > 0:
                         record_signal(kind, sym, name, code,
                                       {"drop_pct": 100.0, "absorbed_hamt": round(absorbed / HAMT, 4),
                                        "price": last_q[2], "last_queue_m": round(last_q[1] / 1e6, 1),
                                        "vol_added_m": round(vol_added / 1e6, 1),
-                                       "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, absorbed / HAMT)
-                    if cfg["alert_queue"] and absorbed / HAMT >= cfg["queue_min_hamt"] and real_trade:
+                                       "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, absorbed / HAMT, day=ev_day)
+                    if (cfg["alert_queue"] and absorbed / HAMT >= cfg["queue_min_hamt"] and real_trade):
                         if cooldown_ok((code, kind), 480):
                             if last_q[3] == "sell":
                                 msg = f"صف فروش {sym} جمع شد؛ حدود {absorbed / HAMT:.2f} همت صف برداشته شد (آخرین صف: {last_q[1] / 1e6:.1f} م سهم)"
@@ -1544,7 +1721,7 @@ def process_snapshot(rows, ct_map, blocks=None):
                                       data={"absorbed_hamt": round(absorbed / HAMT, 2), "price": last_q[2],
                                             "last_queue_m": round(last_q[1] / 1e6, 1),
                                             "vol_added_m": round(vol_added / 1e6, 1),
-                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
+                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, day=ev_day)
                 dq.clear()
         # پول حقیقی
         net_h = r["net_i_hamt"]
@@ -1560,28 +1737,31 @@ def process_snapshot(rows, ct_map, blocks=None):
                     break
             if oldf:
                 delta = net_h - oldf[1]
+                ev_day = r.get("dEven") or de
                 # تغییر پول حقیقی در پنجره؛ علامت خالص امروز شرط نیست (ورود در روز منفی هم ورود است)
-                if delta >= 0.005:
+                if delta > 0.0001:
                     record_signal("smart_in", sym, name, code,
                                   {"delta_hamt": round(delta, 3), "net_hamt": round(net_h, 3), "price": r["last"],
-                                   "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, delta)
-                elif delta <= -0.005:
+                                   "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, delta, day=ev_day)
+                elif delta < -0.0001:
                     record_signal("smart_out", sym, name, code,
                                   {"delta_hamt": round(delta, 3), "net_hamt": round(net_h, 3), "price": r["last"],
-                                   "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, abs(delta))
-                if cfg["alert_smart"] and abs(delta) >= cfg["smart_min_hamt"]:
+                                   "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, abs(delta), day=ev_day)
+                th = float(cfg["smart_min_hamt"])
+                hit = ((abs(delta) > 0 and th <= 0) or (th > 0 and abs(delta) >= th))
+                if cfg["alert_smart"] and hit:
                     if delta > 0:
                         if cooldown_ok((code, "smart_in"), 900):
                             msg = f"ورود پول حقیقی به {sym}: {delta:.2f} همت در {cfg['smart_window']} ثانیه (خالص امروز {net_h:.2f} همت)"
                             add_alert("smart_in", sym, name, code, msg,
                                       data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"],
-                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
+                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, day=ev_day)
                     elif delta < 0:
                         if cooldown_ok((code, "smart_out"), 900):
                             msg = f"خروج پول حقیقی از {sym}: {abs(delta):.2f} همت در {cfg['smart_window']} ثانیه (خالص امروز {net_h:.2f} همت)"
                             add_alert("smart_out", sym, name, code, msg,
                                       data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"],
-                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
+                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, day=ev_day)
             srec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
                     "net_hamt": net_h, "delta_hamt": round(delta, 2) if delta is not None else None,
                     "ratio": r["ratio_i"], "bi_v": r["bi_v"], "si_v": r["si_v"]}
@@ -1600,13 +1780,14 @@ def process_snapshot(rows, ct_map, blocks=None):
             vol_rows.append(vrec)
             if (cfg["alert_vol"] and ratio >= cfg["vol_mult"]
                     and r["val"] / HAMT >= cfg["vol_min_hamt"]):
-                if (de, code) not in VOL_ALERTED:
-                    VOL_ALERTED.add((de, code))
+                ev_day = r.get("dEven") or de
+                if (ev_day, code) not in VOL_ALERTED:
+                    VOL_ALERTED.add((ev_day, code))
                     msg = f"حجم {sym} به {ratio:.1f} برابر میانگین ۳۰ روزه رسید ({r['vol'] / 1e6:.1f} م سهم در برابر میانگین {avg / 1e6:.1f} م)"
                     add_alert("volume", sym, name, code, msg,
                               data={"ratio": round(ratio, 2), "vol_m": round(r["vol"] / 1e6, 1),
                                     "avg_m": round(avg / 1e6, 1), "price": r["last"],
-                                    "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
+                                    "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, day=ev_day)
         day_snap[code] = {
             "code": code, "sym": sym, "name": name, "dEven": r["dEven"], "price": r["last"],
             "close": r["close"], "yest": r["yest"], "d": r["d"], "dc": r["dc"],
@@ -1625,6 +1806,10 @@ def process_snapshot(rows, ct_map, blocks=None):
         with db() as con:
             con.executemany("INSERT INTO day(code,dEven,data) VALUES(?,?,?) ON CONFLICT(code) DO UPDATE SET dEven=excluded.dEven,data=excluded.data",
                             [(k, v["dEven"], json.dumps(v, ensure_ascii=False)) for k, v in day_snap.items()])
+    except Exception:
+        pass
+    try:
+        save_livehist(cur_de)
     except Exception:
         pass
     sell_list.sort(key=lambda x: -x["qval_hamt"])
@@ -1827,6 +2012,11 @@ def monitor_loop():
                 ct = {}
                 with LOCK:
                     STATE["status"] = f"دیده‌بان رسید ولی حقیقی/حقوقی خطا داد ({type(e).__name__})"
+            if items:
+                try:
+                    ct = enrich_ct_live(items, ct)
+                except Exception:
+                    pass
             td = current_trade_day()
             rows = parse_watch(items, ct, de=td)
             src = "CDN"
@@ -1933,29 +2123,35 @@ def load_adj_all():
     return dict(c["adj"])
 
 
-def get_avg30():
-    """میانگین حجم ۳۰ روز اخیر هر نماد (بدون روز جاری) از کش؛ با تغییر روز یا تاریخچه دوباره حساب می‌شود."""
-    de = day_even()
-    if AVG_CACHE.get("day") == str(de) and AVG_CACHE.get("ver") == DATA_VER[0] and AVG_CACHE.get("avg"):
+def get_avg30(today_even=0):
+    """میانگین حجم ۳۰ روز اخیر هر نماد (بدون روز جاری) از کش؛ با تغییر روز/تاریخچه/روز معاملاتی دوباره حساب می‌شود."""
+    de = int(today_even or 0)
+    if de <= 19000000:
+        with LOCK:
+            days = [int(num(d.get("dEven"))) for d in (STATE.get("day") or {}).values() if isinstance(d, dict)]
+        de = max(days or [0])
+    if de <= 19000000:
+        de = last_market_day()
+    if (AVG_CACHE.get("avg") and AVG_CACHE.get("ver") == DATA_VER[0]
+            and AVG_CACHE.get("day") == str(day_even()) and AVG_CACHE.get("de") == de):
         return AVG_CACHE["avg"]
     hist, _ = load_hist_all()
     avgs = {}
     for code, rows in hist.items():
-        rws = rows
-        day = None
-        with LOCK:
-            day = (STATE.get("day") or {}).get(code)
-        today_even = int(num(day.get("dEven"))) if day else 0
-        if today_even <= 19000000:
-            today_even = last_market_day()
-        use = [r for r in rws if r[0] < today_even]
+        try:
+            rws = sorted([r for r in (rows or []) if isinstance(r, list) and len(r) > 2],
+                         key=lambda r: int(num(r[0])))
+        except Exception:
+            rws = rows or []
+        use = [r for r in rws if 19000000 < int(num(r[0])) < de]
         use = use[-30:]
-        use = [r[2] for r in use if num(r[2]) > 0]
-        if len(use) >= 5:
-            avgs[code] = sum(use) / len(use)
+        vols = [num(r[2]) for r in use if num(r[2]) > 0]
+        if len(vols) >= 5:
+            avgs[code] = sum(vols) / len(vols)
     AVG_CACHE["avg"] = avgs
-    AVG_CACHE["day"] = str(de)
+    AVG_CACHE["day"] = str(day_even())
     AVG_CACHE["ver"] = DATA_VER[0]
+    AVG_CACHE["de"] = de
     return avgs
 
 
@@ -2979,28 +3175,32 @@ def compute_board():
     # جهش حجم: فقط از آخرین داده زندهٔ دیده‌بان (نه هشدارهای ذخیره‌شدهٔ قبلی روز) تا
     # نمادی که الان نسبتش زیر آستانه است یا حجمش اصلاح شده، در کادر نماند.
     vol_items = []
-    for v in vol_live:
-        ratio, val = num(v.get("ratio")), num(v.get("val_hamt"))
-        if ratio < vm or val < vmin:
-            continue
-        vol_items.append({"ts": None, "day": day, "kind": "volume", "sym": v.get("sym", ""), "name": v.get("name", ""),
-                          "code": v.get("code", ""), "msg": "",
-                          "data": {"ratio": ratio, "vol_m": v.get("vol_m"), "avg_m": v.get("avg_m"),
-                                   "price": v.get("price"), "d": v.get("d"), "val_hamt": val}})
+    if cfg.get("alert_vol", True):
+        for v in vol_live:
+            ratio, val = num(v.get("ratio")), num(v.get("val_hamt"))
+            if ratio < vm or val < vmin:
+                continue
+            vol_items.append({"ts": None, "day": day, "kind": "volume", "sym": v.get("sym", ""), "name": v.get("name", ""),
+                              "code": v.get("code", ""), "msg": "",
+                              "data": {"ratio": ratio, "vol_m": v.get("vol_m"), "avg_m": v.get("avg_m"),
+                                       "price": v.get("price"), "d": v.get("d"), "val_hamt": val}})
     volume = merge_best(vol_items, lambda it: num((it.get("data") or {}).get("ratio")), lambda a, b: a > b)
     volume.sort(key=lambda it: -num((it.get("data") or {}).get("ratio")))
 
     sell_src = []
     smart_in_src, smart_out_src = [], []
+    qon = bool(cfg.get("alert_queue", True))
+    smon = bool(cfg.get("alert_smart", True))
     for it in alerts_src + sig_src:
         kind = it["kind"]
         dd = it["data"]
         if kind == "sell_collect":
             dr = 100.0 if dd.get("drop_pct") is None else num(dd.get("drop_pct"))
-            if num(dd.get("absorbed_hamt")) >= qmin and dr >= qdrop:
+            if qon and num(dd.get("absorbed_hamt")) >= qmin and dr >= qdrop:
                 sell_src.append(it)
         elif kind in ("smart_in", "smart_out"):
-            if abs(num(dd.get("delta_hamt"))) >= smin:
+            dl = abs(num(dd.get("delta_hamt")))
+            if smon and ((smin > 0 and dl >= smin) or (smin <= 0 and dl > 0)):
                 (smart_in_src if kind == "smart_in" else smart_out_src).append(it)
     sell = merge_best(sell_src, lambda it: num((it.get("data") or {}).get("absorbed_hamt")), lambda a, b: a > b)
     sell.sort(key=lambda it: -num((it.get("data") or {}).get("absorbed_hamt")))
@@ -3087,12 +3287,24 @@ def scan_list(kind):
 def run_diag():
     res = []
     test_code = next(iter(UNIVERSE), "46348559193224090")
+
+    def avg_diag():
+        hist, _ = load_hist_all()
+        rows = hist.get(test_code) or []
+        avgs = get_avg30()
+        last_d = int(num(rows[-1][0])) if rows else 0
+        av = avgs.get(test_code)
+        return (1 if av else 0,
+                f"{test_code}: آخرین روز تاریخچه {last_d}، {len(rows)} روز، میانگین ۳۰ روزه {((av or 0) / 1e6):.2f} م")
+
     tests = [
+        ("تاریخچهٔ ذخیره‌شده و میانگین ۳۰ روزه", avg_diag),
         ("دیده‌بان بازار (GetMarketWatch)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش، {sum(1 for r in rows if r.get('has_book'))} با دفتر سفارش، {sum(1 for r in rows if r.get('queue'))} صف"))(parse_watch(fetch_watch()))),
         ("دفتر سفارش نماد نمونه (BestLimits)", lambda: (lambda bl: (len(bl), f"{len(bl)} سطح"))(fetch_best_limits(test_code))),
         ("دیده‌بان نسخهٔ قدیمی (MarketWatchPlus)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش"))(parse_watch(fetch_watch_old(with_prices=True)))),
         ("قیمت امروز نماد (GetClosingPriceInfo)", lambda: (lambda q: (1 if q else 0, f"حجم {int(num((q or {}).get('vol'))):,}"))(fetch_closing_info(test_code))),
-        ("حقیقی/حقوقی همه (GetClientTypeAll)", lambda: (lambda d: (len(d), "ok"))(fetch_ct_all())),
+        ("حقیقی/حقوقی همه (GetClientTypeAll)", lambda: (lambda d: (len(d), "ok"))(parse_ct_all(get_json(CDN + "/ClientType/GetClientTypeAll", timeout=20, retries=0)))),
+        ("حقیقی/حقوقی زندهٔ قدیمی (ClientTypeAll)", lambda: (lambda d: (len(d), f"{len(d)} نماد"))(fetch_ct_all_old())),
         ("تاریخچه روزانه (GetClosingPriceDailyList)", lambda: (lambda j: (len(j.get('closingPriceDaily') or []), "ok"))(get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/{test_code}/5", timeout=15, retries=0))),
         ("تاریخچه حقیقی/حقوقی (GetClientTypeHistory)", lambda: (lambda j: (len(j.get('clientType') or []), "ok"))(get_json(f"{CDN}/ClientType/GetClientTypeHistory/{test_code}", timeout=15, retries=0))),
     ]
