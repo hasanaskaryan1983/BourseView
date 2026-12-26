@@ -221,7 +221,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۱۶</span>
+  <span id="verBadge" class="pill">نسخه ۱۷</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -387,7 +387,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "16";
+const PAGE_VER = "17";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -722,15 +722,16 @@ function renderLive() {
         "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b class='" + (r.net_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(r.net_hamt, 2) + "</b><small class='" + clsPct(r.delta_hamt) + "'>" + (r.delta_hamt === null || r.delta_hamt === undefined ? "—" : faNum(r.delta_hamt, 2)) + "</small></td><td>" + (r.ratio === null || r.ratio === undefined ? "—" : faNum(r.ratio * 100, 1) + "٪") + "</td></tr>"));
   }
   // volume
-  const vols = (live.volume || []).filter(v => v.ratio >= 1.2).slice(0, 30);
+  const mult = (live.cfg || {}).vol_mult || 2;
+  const vmin = (live.cfg || {}).vol_min_hamt || 0;
+  const vols = (live.volume || []).filter(v => v.ratio >= mult && (v.val_hamt || 0) >= vmin).slice(0, 30);
   $("#volCount").textContent = vols.length ? "نمایش " + faNum(vols.length) + " نماد" : "";
   const prep = live.prep || {};
   if (!vols.length) {
     if (prep.status === "running") $("#volBody").innerHTML = emptyBox("<span class='loader'></span> تاریخچه در حال آماده‌سازی است (" + faNum(prep.done || 0) + " از " + faNum(prep.total || 0) + ")؛ بعد از آماده شدن، جهش حجم اینجا می‌آید.");
     else if (prep.status === "idle") $("#volBody").innerHTML = emptyBox("تاریخچه هنوز شروع نشده؛ دکمهٔ «دریافت دوبارهٔ تاریخچه» در تب هشدارها را بزنید.");
-    else $("#volBody").innerHTML = emptyBox("فعلاً نمادی با حجم بیش از ۱٫۲ برابر میانگین ۳۰ روزه نیست." + (prep.status === "error" ? " (" + esc(prep.msg || "دریافت تاریخچه ناموفق بود") + ")" : ""));
+    else $("#volBody").innerHTML = emptyBox("فعلاً نمادی با حجم بیش از " + faNum(mult) + " برابر میانگین ۳۰ روزه و ارزش کافی نیست." + (prep.status === "error" ? " (" + esc(prep.msg || "دریافت تاریخچه ناموفق بود") + ")" : ""));
   } else {
-    const mult = (live.cfg || {}).vol_mult || 2;
     $("#volBody").innerHTML = table(["نماد", "قیمت / تغییر", "امروز / میانگین ۳۰ روزه (م)", "نسبت"],
       vols.map(r => "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
         "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td>" + faNum(r.vol_m, 1) + "<small>" + faNum(r.avg_m, 1) + "</small></td><td class='" + (r.ratio >= mult ? "or" : "") + "'><b>" + faNum(r.ratio, 2) + "×</b></td></tr>"));
@@ -1082,7 +1083,7 @@ let alertsLoading = false;
 let alertInfo = {};
 let alertBoardDay = "";
 let alertBoard = null;
-const abSort = {smart_in: "rel", smart_out: "rel"};
+const abSort = {smart_in: "amt", smart_out: "amt"};
 const ABOX = {
   volume: {kind: "volume", icon: "📊", label: "جهش حجم", cls: "or", empty: "هشدار جهش حجمی برای این روز ثبت نشده است."},
   sell_collect: {kind: "sell_collect", icon: "🔻", label: "جمع شدن صف فروش", cls: "pos", empty: "هشدار جمع شدن صف فروش برای این روز ثبت نشده است."},

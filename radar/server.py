@@ -44,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "16"
+APP_VER = "17"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -194,11 +194,11 @@ def num(x, default=0.0):
 
 def is_stock(it):
     """فقط سهم عادی (بورس/فرابورس/نوآفرین/بازار پایه)؛ صندوق/آتی/اختیار/حق تقدم کنار گذاشته می‌شود."""
-    # کد yVal معتبرترین تشخیص نوع ابزار است: ۳۰۰ = سهم عادی؛ بقیه (حق تقدم/صندوق/اوراق/آپشن) کنار می‌روند
+    # کدهای yVal سهم عادی: ۳۰۰ = سهم بورس، ۳۰۳ = سهم فرابورس، ۳۰۹ = سهم بازار پایه، ۳۱۳ = شرکت‌های کوچک و متوسط
     yv = int(num(it.get("yVal") or it.get("yval")))
-    if yv == 300:
+    if yv in (300, 303, 309, 313):
         return True
-    if yv in (301, 302, 303, 306, 309, 310, 311, 312, 313, 316, 317, 318, 319, 321):
+    if yv in (301, 302, 304, 306, 307, 311, 312, 316, 317, 318, 319, 320, 321, 322, 323):
         return False
     isin = str(it.get("insID") or it.get("cIsin") or "").strip().upper()
     if isin.startswith(STOCK_ISIN_PREFIXES):
@@ -3273,8 +3273,9 @@ def compute_board():
         return (dl / v * 100.0) if v > 0 else 0.0
     sin = merge_best(smart_in_src, sm_amt, lambda a, b: a > b)
     sout = merge_best(smart_out_src, sm_amt, lambda a, b: a > b)
-    sin.sort(key=lambda it: (-sm_key(it), -sm_amt(it)))
-    sout.sort(key=lambda it: (-sm_key(it), sm_amt(it)))
+    # ترتیب کادر پول: ابتدا بیشترین مقدار (همت)؛ نسبت ارزش فقط برای تساوی
+    sin.sort(key=lambda it: (-sm_amt(it), -sm_key(it)))
+    sout.sort(key=lambda it: (-sm_amt(it), -sm_key(it)))
     return {"day": day, "items": {"volume": volume[:300], "sell_collect": sell[:300],
                                 "smart_in": sin[:300], "smart_out": sout[:300]}}
 
@@ -3334,6 +3335,10 @@ def scan_list(kind):
         return st["sell_queues" if kind == "sell" else "buy_queues"]
     if kind in ("smart_in", "smart_out", "vol"):
         key = {"smart_in": "smart_in", "smart_out": "smart_out", "vol": "volume"}[kind]
+        if kind == "vol":
+            c = cfg_effective()
+            vm = float(c["vol_mult"]); vmin = float(c["vol_min_hamt"])
+            return [r for r in st[key] if num(r.get("ratio")) >= vm and num(r.get("val_hamt")) >= vmin]
         return st[key]
     rows = [base(d) for d in day if isinstance(d, dict) and d.get("sym")]
     if kind == "pos":
