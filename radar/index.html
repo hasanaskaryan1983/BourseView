@@ -218,7 +218,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۶</span>
+  <span id="verBadge" class="pill">نسخه ۷</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -277,12 +277,15 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <!-- indicators -->
   <section id="tab-ind" class="tab">
     <div class="card">
-      <div class="ch"><h2>تحلیل روند و RSI</h2><span class="muted" id="indUpd"></span></div>
+      <div class="ch"><h2>تحلیل EMA و RSI</h2><span class="muted" id="indUpd"></span></div>
       <div class="chips" id="indSections">
-        <button data-sec="trend" class="on">روند</button>
-        <button data-sec="rsi_d">RSI روزانه پایین</button>
-        <button data-sec="rsi_w">RSI هفتگی برگشتی</button>
-        <button data-sec="rsi_m">RSI ماهانه برگشتی</button>
+        <button data-sec="ema_d" class="on">EMA روزانه</button>
+        <button data-sec="ema_w">EMA هفتگی</button>
+        <button data-sec="ema_m">EMA ماهانه</button>
+        <button data-sec="rsi_d">RSI روزانه</button>
+        <button data-sec="rsi_w">RSI هفتگی</button>
+        <button data-sec="rsi_m">RSI ماهانه</button>
+        <button data-sec="common">مشترک EMA و RSI</button>
       </div>
       <div id="indSummary"></div>
       <div id="indControls"></div>
@@ -319,7 +322,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
 <nav class="bottom">
   <button data-tab="live" class="on"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>زنده</span></button>
   <button data-tab="tops"><svg viewBox="0 0 24 24"><path d="M5 20v-9M12 20V5M19 20v-7M3 20h18"/></svg><span>برترین‌ها</span></button>
-  <button data-tab="ind"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 6-8"/><path d="M15 6h3v3"/></svg><span>تحلیل روند</span></button>
+  <button data-tab="ind"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 6-8"/><path d="M15 6h3v3"/></svg><span>EMA و RSI</span></button>
   <button data-tab="alerts"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 10-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21a2 2 0 004 0"/></svg><span>هشدارها</span></button>
 </nav>
 <div id="toast" class="toast hidden"></div>
@@ -387,9 +390,8 @@ let topsData = {};
 let topsBusy = {};
 let topsLoading = false;
 let indData = null;
-let indTf = "daily";
-let indSec = "trend";
-let indTrend = "all";
+let indSec = "ema_d";
+let indCommonTf = "daily";
 let indLoading = false;
 let soundOn = false;
 let audioCtx = null;
@@ -397,7 +399,7 @@ let toastTimer = null;
 let alertsList = [];
 
 /* ---------- cache (حفظ نتایج بین تب‌ها و رفرش) ---------- */
-const CACHE_KEY = "radar_cache_v3";
+const CACHE_KEY = "radar_cache_v4";
 function tehranDayStr() {
   try { return new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Tehran"}).format(new Date()); }
   catch (e) { return new Date().toISOString().slice(0, 10); }
@@ -537,6 +539,7 @@ function indBox(title, ind) {
   h += "<br>ADX: <b>" + faNum(ind.adx, 1) + "</b> | +DI: " + faNum(ind.di_plus, 1) + " | −DI: " + faNum(ind.di_minus, 1);
   h += "<br>MFI: <b>" + faNum(ind.mfi, 1) + "</b> | ATR٪: " + faNum(ind.atr_pct, 2);
   h += "<br>EMA: ۲۰=" + faPrice(ind.ema20) + " | ۵۰=" + faPrice(ind.ema50) + " | ۲۰۰=" + faPrice(ind.ema200) + " (" + esc(ind.ema_align || "—") + ")";
+  h += "<br>EMA ۹/۲۱: <b>" + faPrice(ind.ema9) + " / " + faPrice(ind.ema21) + "</b>" + (ind.ema_turn === "up" ? " <span class='badge green'>کراس صعودی</span>" : ind.ema_turn === "down" ? " <span class='badge red'>کراس نزولی</span>" : "");
   h += "<br>بولینگر: %B=" + faNum(ind.bb_pct, 2) + (ind.bb_squeeze ? " <span class='badge orange'>فشرده</span>" : "") + " | پهنا: " + faNum(ind.bb_width, 1) + "٪";
   if (ind.ichi_pos && ind.ichi_pos !== "—") h += "<br>ایچیموکو: " + esc(ind.ichi_pos) + " | TK: " + esc(ind.ichi_tk || "—");
   h += "</div></div>";
@@ -910,19 +913,9 @@ function renderTops() {
   }
 }
 
-/* ---------- indicators ---------- */
-const TRENDS = [["all","همه"],["up","صعودی"],["neutral","خنثی"],["down","نزولی"],["align_up","روزانه+هفتگی صعودی"],["align_down","روزانه+هفتگی نزولی"]];
-function trendMatch(r, key, wmap) {
-  if (key === "all") return true;
-  if (key === "up") return r.trend === "صعودی" || r.trend === "صعودی قوی";
-  if (key === "neutral") return r.trend === "خنثی";
-  if (key === "down") return r.trend === "نزولی" || r.trend === "نزولی قوی";
-  const w = wmap[r.code];
-  if (!w || !w.trend || !r.trend) return false;
-  if (key === "align_up") return r.trend.indexOf("صعودی") >= 0 && w.trend.indexOf("صعودی") >= 0;
-  if (key === "align_down") return r.trend.indexOf("نزولی") >= 0 && w.trend.indexOf("نزولی") >= 0;
-  return true;
-}
+/* ---------- indicators (EMA + RSI) ---------- */
+const IND_TF_LABEL = {daily: "روزانه", weekly: "هفتگی", monthly: "ماهانه"};
+const IND_TF_KEY = {d: "daily", w: "weekly", m: "monthly"};
 async function loadIndicators(force) {
   if (indData) renderIndicators();
   else $("#indBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال محاسبهٔ اندیکاتورهای روند…</div>";
@@ -953,13 +946,13 @@ function renderIndicators() {
   $$("#indSections button").forEach(b => b.onclick = () => { indSec = b.dataset.sec; renderIndicators(); });
   if (!indData) return;
   $("#indUpd").textContent = "محاسبه: " + (indData.updated || "—") + " | " + faNum(indData.hist_count || 0) + " نماد با تاریخچه";
-  const tc = indData.trend_counts || {};
   const rc = indData.rsi_counts || {};
-  const upCnt = (tc["صعودی قوی"] || 0) + (tc["صعودی"] || 0);
-  const dnCnt = (tc["نزولی قوی"] || 0) + (tc["نزولی"] || 0);
+  const ec = (indData.ema || {}).counts || {};
+  const cc = (indData.common || {}).counts || {};
   $("#indSummary").innerHTML = "<div class='chips' style='margin-top:2px'>" +
-    "<span class='pill'>روند روزانه: <b class='pos'>" + faNum(upCnt) + " صعودی</b> · <b>" + faNum(tc["خنثی"] || 0) + " خنثی</b> · <b class='neg'>" + faNum(dnCnt) + " نزولی</b></span>" +
+    "<span class='pill'>EMA(۹/۲۱) ورود صعودی: روزانه <b class='pos'>" + faNum(ec.daily || 0) + "</b> · هفتگی <b>" + faNum(ec.weekly || 0) + "</b> · ماهانه <b>" + faNum(ec.monthly || 0) + "</b></span>" +
     "<span class='pill'>RSI روزانه: <b class='bl'>" + faNum(rc.oversold || 0) + " ≤۳۰</b> · <b>" + faNum(rc.low || 0) + " ۳۰–۴۵</b> · <b>" + faNum(rc.neutral || 0) + " ۴۵–۵۵</b> · <b>" + faNum(rc.up || 0) + " ۵۵–۷۰</b> · <b class='neg'>" + faNum(rc.overbought || 0) + " ≥۷۰</b></span>" +
+    "<span class='pill'>مشترک RSI و EMA: روزانه <b>" + faNum(cc.daily || 0) + "</b> · هفتگی <b>" + faNum(cc.weekly || 0) + "</b> · ماهانه <b>" + faNum(cc.monthly || 0) + "</b></span>" +
     "</div>";
   const prep = indData.prep || {};
   const allDaily = indData.daily || [];
@@ -969,41 +962,70 @@ function renderIndicators() {
     else $("#indBody").innerHTML = emptyBox("تاریخچه‌ای برای محاسبه موجود نیست. در تب هشدارها «دریافت دوبارهٔ تاریخچه» یا «تست اتصال» را بزنید.");
     return;
   }
-  if (indSec === "trend") renderTrendSection();
+  if (indSec.indexOf("ema_") === 0) renderEmaSection();
+  else if (indSec === "common") renderCommonSection();
   else renderRsiSection();
 }
-function renderTrendSection() {
-  $("#indControls").innerHTML =
-    "<div class='chips' id='tfChips'><button data-tf='daily'" + (indTf === "daily" ? " class='on'" : "") + ">روزانه</button><button data-tf='weekly'" + (indTf === "weekly" ? " class='on'" : "") + ">هفتگی</button></div>" +
-    "<div class='chips' id='trendChips'></div>";
-  $("#tfChips").onclick = (e) => { const b = e.target.closest("button"); if (!b) return; indTf = b.dataset.tf; renderIndicators(); };
-  const all = indData[indTf] || [];
-  const wmap = {};
-  (indData.weekly || []).forEach(x => wmap[x.code] = x);
-  const tc = $("#trendChips");
-  tc.innerHTML = TRENDS.map(([k, lab]) => {
-    const cnt = all.filter(r => trendMatch(r, k, wmap)).length;
-    return "<button data-tr='" + k + "'" + (k === indTrend ? " class='on'" : "") + ">" + lab + " <span class='muted'>" + faNum(cnt) + "</span></button>";
-  }).join("");
-  tc.onclick = (e) => { const b = e.target.closest("button"); if (!b) return; indTrend = b.dataset.tr; renderIndicators(); };
-  const rows = all.filter(r => trendMatch(r, indTrend, wmap)).slice(0, 200);
-  $("#indHint").textContent = "امتیاز روند متقارن است (۰ نزولی قوی تا ۱۰۰ صعودی قوی): جایگاه قیمت نسبت به میانگین‌های بلندمدت، ساختار EMAها، جهت و شتاب MACD، قدرت ADX و RSI. صعودی قوی/نزولی قوی فقط وقتی است که ADX بالای ۲۵ باشد. همهٔ محاسبه‌ها روی قیمت پایانی تعدیل‌شده است؛ هفته از شنبه شروع می‌شود. این جدول تحلیل است، نه توصیهٔ خرید یا فروش.";
-  if (!rows.length) { $("#indBody").innerHTML = emptyBox("در این دسته نمادی نیست."); return; }
-  $("#indBody").innerHTML = table(["نماد", "قیمت / تغییر", "روند", "RSI", "MACD", "ADX / DI", "MFI", "میانگین‌ها"],
-    rows.map(r => {
-      const histCls = r.hist === null || r.hist === undefined ? "" : (r.hist >= 0 ? "pos" : "neg");
-      const mfiCls = r.mfi === null || r.mfi === undefined ? "" : (r.mfi >= 50 ? "pos" : "neg");
-      return "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
-        "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.chg) + "'>" + faPct(r.chg) + "</small></td>" +
-        "<td>" + trendBadge(r) + "</td>" +
-        "<td><b>" + faNum(r.rsi, 1) + "</b><small>" + rsiBadge(r) + (r.rsi_prev !== null && r.rsi_prev !== undefined ? " قبلی " + faNum(r.rsi_prev, 1) : "") + "</small></td>" +
-        "<td>" + faNum(r.macd, 2) + "<small class='" + histCls + "'>هیست " + faNum(r.hist, 2) + (r.cross === "up" ? " • کراس صعودی" : r.cross === "down" ? " • کراس نزولی" : "") + "</small></td>" +
-        "<td><b>" + faNum(r.adx, 1) + "</b><small>+DI " + faNum(r.di_plus, 1) + " / −DI " + faNum(r.di_minus, 1) + "</small></td>" +
-        "<td><b class='" + mfiCls + "'>" + faNum(r.mfi, 1) + "</b></td>" +
-        "<td><span class='badge " + (r.ema_align === "صعودی" ? "green" : r.ema_align === "نزولی" ? "red" : "gray") + "'>" + esc(r.ema_align || "—") + "</span></td></tr>";
-    }));
+function emaTable(list, tf) {
+  const lab = tf === "daily" ? "کراس صعودی امروز" : tf === "weekly" ? "کراس صعودی این هفته" : "کراس صعودی این ماه";
+  return table(["نماد", "قیمت / تغییر", "EMA ۹", "EMA ۲۱", "فاصله ۹ از ۲۱", "وضعیت (EMA ۵۰)"], list.map(r => {
+    const tr = r.ema_trend || "";
+    const tcls = tr.indexOf("بالای") === 0 ? "pos" : tr.indexOf("زیر") === 0 ? "neg" : "";
+    return "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
+      "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.chg) + "'>" + faPct(r.chg) + "</small></td>" +
+      "<td>" + faPrice(r.ema9) + "</td><td>" + faPrice(r.ema21) + "</td>" +
+      "<td class='pos'><b>" + (r.ema_gap === null || r.ema_gap === undefined ? "—" : faPct(r.ema_gap)) + "</b></td>" +
+      "<td><span class='badge green'>" + lab + "</span><small class='" + tcls + "'>" + esc(tr || "—") + "</small></td></tr>";
+  }));
 }
-function rsiTable(list, kind) {
+function renderEmaSection() {
+  const em = indData.ema || {};
+  const tf = IND_TF_KEY[indSec.slice(4)] || "daily";
+  const list = em[tf] || [];
+  const pos = (em.positive || {})[tf];
+  const name = IND_TF_LABEL[tf] || tf;
+  let desc = "";
+  if (tf === "daily") desc = "سهم‌هایی که در آخرین کندل روزانه، EMA ۹ از EMA ۲۱ به بالا کراس کرده‌اند (کراس صعودی ۹/۲۱ — ورود روزانه).";
+  else if (tf === "weekly") desc = "سهم‌هایی که در کندل هفتهٔ جاری، EMA ۹ هفتگی از EMA ۲۱ به بالا کراس کرده است (EMA هفتگی مثبت شده).";
+  else desc = "سهم‌هایی که در کندل ماه جاری، EMA ۹ ماهانه از EMA ۲۱ به بالا کراس کرده است (EMA ماهانه مثبت شده).";
+  const box = "<div class='rsiBox'><b>EMA " + name + (tf === "daily" ? " — ورود صعودی" : " — مثبت شده") + "</b> — " + desc +
+    " تعداد فعلی: <b>" + faNum(list.length) + "</b> نماد" +
+    (pos === undefined ? "" : " (در حال حاضر " + faNum(pos) + " سهم EMA ۹ بالای EMA ۲۱ دارند)") + ".</div>";
+  $("#indControls").innerHTML = box;
+  if (list.length) $("#indBody").innerHTML = emaTable(list, tf);
+  else $("#indBody").innerHTML = emptyBox("در آخرین کندل " + name + " هیچ سهمی کراس صعودی EMA(۹/۲۱) نداده است.");
+  let hint = "EMA ۹ سریع‌تر از EMA ۲۱ حرکت می‌کند؛ وقتی EMA ۹ از پایین بالای EMA ۲۱ برود یعنی روند کوتاه‌مدت مثبت شده است. ";
+  if (tf === "daily") hint += "سیگنال وقتی قوی‌تر است که قیمت بالای EMA ۵۰ (و در دید بلندمدت EMA ۲۰۰) باشد؛ اگر قیمت زیر EMA ۵۰ است، این کراس ممکن است فقط یک برگشت کوتاه در روند نزولی باشد. ";
+  else if (tf === "weekly") hint += "کندل هفتهٔ جاری تا پایان هفته کامل نیست و ممکن است تا چهارشنبه کراس برگردد. ";
+  else hint += "کندل ماه جاری در حال تشکیل است و EMA ماهانه دید بلندمدت می‌دهد؛ برای سهم‌هایی که تاریخچهٔ ماهانه‌شان کمتر از ۲۲ ماه است محاسبه نمی‌شود. ";
+  hint += "همهٔ محاسبه‌ها روی قیمت پایانی تعدیل‌شده است؛ هفته از شنبه و ماه بر اساس تقویم ایران است. این جدول تحلیل است، نه توصیهٔ خرید یا فروش.";
+  $("#indHint").textContent = hint;
+}
+function commonTable(list) {
+  return table(["نماد", "قیمت / تغییر", "RSI", "EMA ۹ / ۲۱", "سیگنال‌ها"], list.map(r =>
+    "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
+    "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.chg) + "'>" + faPct(r.chg) + "</small></td>" +
+    "<td><b>" + faNum(r.rsi, 1) + "</b><small>قبلی " + (r.rsi_prev === null || r.rsi_prev === undefined ? "—" : faNum(r.rsi_prev, 1)) + " " + rsiBadge(r) + "</small></td>" +
+    "<td>" + faPrice(r.ema9) + " / " + faPrice(r.ema21) + "<small>" + esc(r.ema_trend || "—") + "</small></td>" +
+    "<td><span class='badge green'>RSI برگشتی</span> <span class='badge green'>EMA مثبت</span></td></tr>"));
+}
+function renderCommonSection() {
+  const cm = indData.common || {};
+  const counts = cm.counts || {};
+  const tf = indCommonTf;
+  const name = IND_TF_LABEL[tf] || tf;
+  const list = cm[tf] || [];
+  const chips = "<div class='chips' id='commonTf'>" +
+    ["daily", "weekly", "monthly"].map(k => "<button data-tf='" + k + "'" + (tf === k ? " class='on'" : "") + ">" + IND_TF_LABEL[k] + " <span class='muted'>" + faNum(counts[k] || 0) + "</span></button>").join("") +
+    "</div>";
+  const box = "<div class='rsiBox'><b>مشترک RSI و EMA — " + name + "</b> — سهم‌هایی که هم‌زمان در کندل " + name + " دو شرط را دارند: RSI برگشتی و کراس صعودی EMA(۹/۲۱). تعداد: <b>" + faNum(list.length) + "</b> نماد.</div>";
+  $("#indControls").innerHTML = chips + box;
+  $("#commonTf").onclick = (e) => { const b = e.target.closest("button"); if (!b) return; indCommonTf = b.dataset.tf; renderIndicators(); };
+  if (list.length) $("#indBody").innerHTML = commonTable(list);
+  else $("#indBody").innerHTML = emptyBox("در کندل " + name + " هیچ سهمی هم‌زمان سیگنال RSI و EMA نداشته است.");
+  $("#indHint").textContent = "این بخش فقط اشتراک دو فهرست است: هم RSI(۱۴) در ناحیهٔ کم‌فشار بوده و نسبت به کندل قبل بالا آمده، هم EMA ۹ از EMA ۲۱ به بالا کراس کرده. چون دو شرط باید در یک کندل جمع شوند، تعداد کم است و در بعضی روزها خالی می‌ماند. این جدول تحلیل است، نه توصیهٔ خرید یا فروش.";
+}
+function rsiTable(list) {
   return table(["نماد", "قیمت", "تغییر امروز", "RSI", "RSI قبلی", "وضعیت"], list.map(r => {
     const prev = r.rsi_prev;
     const dir = prev === null || prev === undefined ? "" : (r.rsi > prev ? " <span class='pos'>↑</span>" : r.rsi < prev ? " <span class='neg'>↓</span>" : "");
@@ -1017,34 +1039,23 @@ function rsiTable(list, kind) {
 }
 function renderRsiSection() {
   const R = indData.rsi || {};
-  let box = "", body = "", hint = "";
-  if (indSec === "rsi_d") {
-    const low = R.daily_low || [];
-    box = "<div class='rsiBox'><b>RSI روزانهٔ پایین</b> — سهم‌هایی که RSI(۱۴) روزانه‌شان <b>۳۰ یا کمتر</b> است (اشباع فروش). تعداد فعلی: <b>" + faNum((indData.rsi_counts || {}).oversold || 0) + "</b> نماد.</div>";
-    if (low.length) body = rsiTable(low, "d");
-    else {
-      const lowest = R.daily_lowest || [];
-      body = emptyBox("هیچ سهمی با RSI روزانهٔ ۳۰ یا کمتر در دادهٔ فعلی نیست. برای مقایسه، کم‌ترین RSIهای روزانهٔ بازار: ") + (lowest.length ? rsiTable(lowest, "d") : "");
-    }
-    hint = "RSI پایین یعنی فشار فروش زیاد بوده است؛ «پایین بودن» به‌تنهایی نشانهٔ برگشت نیست. برای خرید در اصلاح، علاوه بر برگشت RSI، روند کلی سهم، حمایت قیمتی، حجم و حد ضرر را هم در نظر بگیرید.";
-  } else if (indSec === "rsi_w") {
-    const list = R.weekly_turn || [];
-    box = "<div class='rsiBox'><b>RSI هفتگی پایین و رو به برگشت</b> — شرط: RSI هفتگی <b>۴۰ یا کمتر</b> و از هفتهٔ قبل <b>بالاتر</b> آمده باشد. تعداد فعلی: <b>" + faNum(list.length) + "</b> نماد.</div>";
-    if (list.length) body = rsiTable(list, "w");
-    else {
-      const lowest = R.weekly_lowest || [];
-      body = emptyBox("هیچ سهمی با RSI هفتگی ۴۰ یا کمتر که نسبت به هفتهٔ قبل بالا رفته باشد نیست.") + (lowest.length ? "<div class='hint'>برای مقایسه، کم‌ترین RSIهای هفتگی بازار:</div>" + rsiTable(lowest, "w") : "");
-    }
-    hint = "RSI هفتگی برگشتی یعنی فشار فروش هفتگی در حال کم شدن است. اگر هم‌زمان روند روزانه هنوز نزولی است، این بیشتر یک نشانهٔ «نزدیک شدن به کف» است تا تأیید قطعی صعود.";
-  } else {
-    const list = R.monthly_turn || [];
-    box = "<div class='rsiBox'><b>RSI ماهانه پایین و رو به برگشت</b> — شرط: RSI ماهانه <b>۴۵ یا کمتر</b> و از ماه قبل <b>بالاتر</b> آمده باشد. تعداد فعلی: <b>" + faNum(list.length) + "</b> نماد (" + faNum(R.monthly_low || 0) + " سهم RSI ماهانه ≤۳۵ دارند).</div>";
-    if (list.length) body = rsiTable(list, "m");
-    else body = emptyBox("هیچ سهمی با RSI ماهانه ۴۵ یا کمتر که نسبت به ماه قبل بالا رفته باشد نیست.");
-    hint = "RSI ماهانه برای دید بلندمدت است و تعداد ماه‌های تاریخچهٔ موجود محدود است (حدود ۲۴ ماه). این نشانه کند است و بهتر است با روند هفتگی تأیید شود.";
-  }
+  const C = R.counts || {};
+  const tf = IND_TF_KEY[indSec.slice(4)] || "daily";
+  const name = IND_TF_LABEL[tf] || tf;
+  const limit = tf === "daily" ? 35 : tf === "weekly" ? 40 : 45;
+  const prevWord = tf === "daily" ? "روز قبل" : tf === "weekly" ? "هفتهٔ قبل" : "ماه قبل";
+  const list = R[tf] || [];
+  const lowest = R[tf + "_lowest"] || [];
+  const extra = tf === "monthly" ? " (" + faNum(R.monthly_low || 0) + " سهم RSI ماهانه ≤۳۵ دارند)" : "";
+  const box = "<div class='rsiBox'><b>RSI " + name + " — برگشتی</b> — شرط: RSI(۱۴) <b>" + faNum(limit) + " یا کمتر</b> و <b>بالاتر</b> از " + prevWord + " باشد. تعداد فعلی: <b>" + faNum(C[tf] !== undefined ? C[tf] : list.length) + "</b> نماد" + extra + ".</div>";
   $("#indControls").innerHTML = box;
-  $("#indBody").innerHTML = body;
+  if (list.length) $("#indBody").innerHTML = rsiTable(list);
+  else $("#indBody").innerHTML = emptyBox("هیچ سهمی با RSI " + name + " " + faNum(limit) + " یا کمتر که نسبت به " + prevWord + " بالا رفته باشد نیست.") + (lowest.length ? "<div class='hint'>برای مقایسه، کم‌ترین RSIهای " + name + " بازار:</div>" + rsiTable(lowest) : "");
+  let hint = "RSI(۱۴) وایلدر با خطوط ۳۰ (اشباع فروش) و ۷۰ (اشباع خرید) و خط میانی ۵۰ استاندارد است. ";
+  hint += "«برگشتی» یعنی RSI در ناحیهٔ پایین بوده و نسبت به " + prevWord + " بالا آمده است؛ RSI پایین به‌تنهایی نشانهٔ برگشت نیست. ";
+  if (tf === "monthly") hint += "تاریخچهٔ ماهانه محدود است (حدود ۲۴ ماه) و این نشانه کند است؛ بهتر است با روند هفتگی تأیید شود.";
+  else if (tf === "weekly") hint += "حد ۴۰ برای هفته بالاتر از ۳۰ روزانه است، چون RSI هفتگی کمتر به اشباع فروش عمیق می‌رسد.";
+  else hint += "حد ۳۵ با شرط صعودی بودن، برگشت‌های زودهنگام نزدیک اشباع فروش را هم می‌گیرد.";
   $("#indHint").textContent = hint;
 }
 

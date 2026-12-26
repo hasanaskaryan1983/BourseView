@@ -43,7 +43,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "6"
+APP_VER = "7"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -2293,6 +2293,19 @@ def ind_record(bars, price):
     e50 = e50s[-1] if e50s else None
     e200 = e200s[-1] if e200s else None
     c = closes[-1] if closes else 0.0
+    # EMA ۹/۲۱: جفت رایج کراس کوتاه‌مدت/سوئینگ؛ EMA ۵۰ فیلتر روند میان‌مدت
+    e9s = ema_series(closes, 9)
+    e21s = ema_series(closes, 21)
+    e9 = e9s[-1] if e9s else None
+    e21 = e21s[-1] if e21s else None
+    ema_turn = None
+    if n >= 22 and None not in (e9s[-1], e9s[-2], e21s[-1], e21s[-2]):
+        if e9s[-2] <= e21s[-2] and e9s[-1] > e21s[-1]:
+            ema_turn = "up"
+        elif e9s[-2] >= e21s[-2] and e9s[-1] < e21s[-1]:
+            ema_turn = "down"
+    ema_gap = round((e9 / e21 - 1) * 100, 2) if (e9 and e21) else None
+    ema_trend = ("بالای EMA۵۰" if c > e50 else "زیر EMA۵۰") if e50 else None
     ema_cross = None
     if n >= 52 and None not in (e20s[-1], e20s[-2], e50s[-1], e50s[-2]):
         if e20s[-2] <= e50s[-2] and e20s[-1] > e50s[-1]:
@@ -2372,6 +2385,9 @@ def ind_record(bars, price):
         "bb_pct": round(bb["pct"], 2) if bb else None,
         "bb_width": round(bb["width"], 2) if bb else None,
         "bb_squeeze": bool(bb["squeeze"]) if bb else False,
+        "ema9": round(e9, 2) if e9 else None,
+        "ema21": round(e21, 2) if e21 else None,
+        "ema_gap": ema_gap, "ema_turn": ema_turn, "ema_trend": ema_trend,
         "ema20": round(e20, 2) if e20 else None,
         "ema50": round(e50, 2) if e50 else None,
         "ema200": round(e200, 2) if e200 else None,
@@ -2508,16 +2524,56 @@ def indicators_all():
 def _slim(r):
     return {"code": r["code"], "sym": r["sym"], "name": r["name"], "price": r["price"],
             "chg": r.get("chg"), "rsi": r.get("rsi"), "rsi_prev": r.get("rsi_prev"),
-            "zone": r.get("zone"), "trend": r.get("trend"), "score": r.get("score")}
+            "zone": r.get("zone"), "trend": r.get("trend"), "score": r.get("score"),
+            "ema9": r.get("ema9"), "ema21": r.get("ema21"), "ema_gap": r.get("ema_gap"),
+            "ema_turn": r.get("ema_turn"), "ema50": r.get("ema50"), "ema_trend": r.get("ema_trend")}
+
+
+# تنظیمات اندیکاتورها (استاندارد و رایج میان معامله‌گران):
+# EMA: جفت ۹ و ۲۱ برای کراس ورود/خروج کوتاه‌مدت؛ EMA ۵۰ فیلتر روند میان‌مدت.
+# RSI: دورهٔ ۱۴ وایلدر، ۳۰/۷۰ و خط میانی ۵۰؛ سیگنال برگشت با شرط «بالاتر از کندل قبل».
+IND_SETTINGS = {"ema_fast": 9, "ema_slow": 21, "rsi_n": 14,
+                "rsi_daily_max": 35, "rsi_weekly_max": 40, "rsi_monthly_max": 45,
+                "rsi_oversold": 30, "rsi_overbought": 70}
+
+
+def _rsi_turn(rec, limit):
+    """سیگنال RSI: در ناحیهٔ کم‌فشار (≤ حد) و بالاتر از کندل قبل (رو به برگشت)."""
+    r = rec.get("rsi"); rp = rec.get("rsi_prev")
+    return r is not None and rp is not None and r <= limit and r > rp
 
 
 def _indicators_compute():
     hist, cth, names = merged_series()
     adjs = load_adj_all()
     daily, weekly = [], []
-    rsi_daily_low, rsi_weekly_turn, rsi_monthly_turn = [], [], []
+    ema_lists = {"daily": [], "weekly": [], "monthly": []}
+    ema_pos = {"daily": 0, "weekly": 0, "monthly": 0}
+    rsi_lists = {"daily": [], "weekly": [], "monthly": []}
+    rsi_lowest = {"daily": [], "weekly": [], "monthly": []}
+    rsi_sig_counts = {"daily": 0, "weekly": 0, "monthly": 0}
+    common = {"daily": [], "weekly": [], "monthly": []}
     rsi_counts = {"oversold": 0, "low": 0, "neutral": 0, "up": 0, "overbought": 0}
-    m_low = m_turn = 0
+    m_low = 0
+
+    def collect(rec, tf, rsi_max):
+        s = _slim(rec)
+        if rec.get("rsi") is not None:
+            rsi_lowest[tf].append(s)
+        e9 = rec.get("ema9"); e21 = rec.get("ema21")
+        pos = e9 is not None and e21 is not None and e9 > e21
+        if pos:
+            ema_pos[tf] += 1
+        ema_sig = rec.get("ema_turn") == "up"
+        rsi_sig = _rsi_turn(rec, rsi_max)
+        if ema_sig:
+            ema_lists[tf].append(s)
+        if rsi_sig:
+            rsi_lists[tf].append(s)
+            rsi_sig_counts[tf] += 1
+        if ema_sig and rsi_sig:
+            common[tf].append(s)
+
     for code, rows in hist.items():
         if not rows or len(rows) < 20:
             continue
@@ -2535,7 +2591,6 @@ def _indicators_compute():
         if r is not None:
             if r <= 30:
                 rsi_counts["oversold"] += 1
-                rsi_daily_low.append(_slim(rec))
             elif r < 45:
                 rsi_counts["low"] += 1
             elif r < 55:
@@ -2544,43 +2599,48 @@ def _indicators_compute():
                 rsi_counts["up"] += 1
             else:
                 rsi_counts["overbought"] += 1
+        collect(rec, "daily", IND_SETTINGS["rsi_daily_max"])
         wb = weekly_bars(rows, ev)
         if len(wb) >= 20:
             wrec = ind_record(wb, price)
             wrec.update(code=code, sym=sym, name=name, chg=chg)
             weekly.append(wrec)
-            wr = wrec.get("rsi"); wp = wrec.get("rsi_prev")
-            # RSI هفتگی پایین (زیر ۴۰) که نسبت به هفتهٔ قبل رو به بالا برگشته است
-            if wr is not None and wp is not None and wr <= 40 and wr > wp:
-                rsi_weekly_turn.append(_slim(wrec))
+            collect(wrec, "weekly", IND_SETTINGS["rsi_weekly_max"])
         mb = monthly_bars(rows, ev)
         if len(mb) >= 16:
             mrec = ind_record(mb, price)
             mrec.update(code=code, sym=sym, name=name, chg=chg)
-            mr = mrec.get("rsi"); mp = mrec.get("rsi_prev")
+            mr = mrec.get("rsi")
             if mr is not None and mr <= 35:
                 m_low += 1
-            # RSI ماهانه پایین (زیر ۴۵) که نسبت به ماه قبل رو به بالا برگشته است
-            if mr is not None and mp is not None and mr <= 45 and mr > mp:
-                m_turn += 1
-                rsi_monthly_turn.append(_slim(mrec))
+            collect(mrec, "monthly", IND_SETTINGS["rsi_monthly_max"])
     daily.sort(key=lambda x: (-x["score"], -(x["rsi"] if x["rsi"] is not None else -1)))
     weekly.sort(key=lambda x: (-x["score"], -(x["rsi"] if x["rsi"] is not None else -1)))
-    rsi_daily_low.sort(key=lambda x: x["rsi"])
-    rsi_daily_lowest = sorted([_slim(x) for x in daily if x.get("rsi") is not None], key=lambda x: x["rsi"])[:15]
-    rsi_weekly_turn.sort(key=lambda x: x["rsi"])
-    rsi_weekly_lowest = sorted([_slim(x) for x in weekly if x.get("rsi") is not None], key=lambda x: x["rsi"])[:15]
-    rsi_monthly_turn.sort(key=lambda x: x["rsi"])
+    def _gap_key(x):
+        g = x.get("ema_gap")
+        return -(g if g is not None else -999)
+    for tf in ("daily", "weekly", "monthly"):
+        ema_lists[tf].sort(key=lambda x: (-(x.get("score") or 0), _gap_key(x)))
+        rsi_lists[tf].sort(key=lambda x: (x.get("rsi") if x.get("rsi") is not None else 999))
+        rsi_lowest[tf].sort(key=lambda x: (x.get("rsi") if x.get("rsi") is not None else 999))
+        rsi_lowest[tf] = rsi_lowest[tf][:15]
+        common[tf].sort(key=lambda x: (-(x.get("score") or 0), _gap_key(x)))
     trend_counts = {}
     for t in ("صعودی قوی", "صعودی", "خنثی", "نزولی", "نزولی قوی"):
         trend_counts[t] = sum(1 for x in daily if x.get("trend") == t)
     return {"daily": daily, "weekly": weekly, "updated": now_tehran().strftime("%H:%M:%S"),
             "hist_count": len(hist), "prep": prep_public(),
-            "trend_counts": trend_counts, "rsi_counts": rsi_counts,
-            "rsi": {"daily_low": rsi_daily_low[:80], "daily_lowest": rsi_daily_lowest,
-                    "weekly_turn": rsi_weekly_turn[:80], "weekly_lowest": rsi_weekly_lowest,
-                    "monthly_turn": rsi_monthly_turn[:80], "monthly_low": m_low,
-                    "monthly_turn_count": m_turn}}
+            "settings": IND_SETTINGS, "trend_counts": trend_counts, "rsi_counts": rsi_counts,
+            "rsi": {"daily": rsi_lists["daily"][:80], "daily_lowest": rsi_lowest["daily"],
+                    "weekly": rsi_lists["weekly"][:80], "weekly_lowest": rsi_lowest["weekly"],
+                    "monthly": rsi_lists["monthly"][:80], "monthly_lowest": rsi_lowest["monthly"],
+                    "monthly_low": m_low, "counts": rsi_sig_counts},
+            "ema": {"daily": ema_lists["daily"][:80], "weekly": ema_lists["weekly"][:80],
+                    "monthly": ema_lists["monthly"][:80],
+                    "counts": {k: len(v) for k, v in ema_lists.items()}, "positive": ema_pos},
+            "common": {"daily": common["daily"][:80], "weekly": common["weekly"][:80],
+                       "monthly": common["monthly"][:80],
+                       "counts": {k: len(v) for k, v in common.items()}}}
 
 
 def fetch_closing_info(code):
