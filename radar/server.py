@@ -120,7 +120,9 @@ STATE = {
     "day": {},
     "max_alert_id": 0,
     "phase": "",
+    "source": "—",
 }
+TRADE_DAY = {"day": 0, "ts": 0.0}  # تاریخ واقعی روز معاملاتی از TSETMC (کش کوتاه)
 QHIST = {}          # code -> deque[(ts, queue_vol, queue_price, kind)]
 FLOWHIST = {}       # code -> deque[(ts, net_hamt)]
 COOL = {}           # (code, kind) -> ts
@@ -178,12 +180,18 @@ def num(x, default=0.0):
 
 def is_stock(it):
     """فقط سهم عادی (بورس/فرابورس/نوآفرین/بازار پایه)؛ صندوق/آتی/اختیار/حق تقدم کنار گذاشته می‌شود."""
+    # کد yVal معتبرترین تشخیص نوع ابزار است: ۳۰۰ = سهم عادی؛ بقیه (حق تقدم/صندوق/اوراق/آپشن) کنار می‌روند
+    yv = int(num(it.get("yVal") or it.get("yval")))
+    if yv == 300:
+        return True
+    if yv in (301, 302, 303, 306, 309, 310, 311, 312, 313, 316, 317, 318, 319, 321):
+        return False
     isin = str(it.get("insID") or it.get("cIsin") or "").strip().upper()
     if isin.startswith(STOCK_ISIN_PREFIXES):
         return True
     if isin:
         return False
-    sym = str(it.get("lVal18AFC") or "").strip()
+    sym = str(it.get("lva") or it.get("lVal18AFC") or "").strip()
     return bool(sym) and len(sym) <= 8 and not any(c.isdigit() for c in sym) and not sym.endswith("ح")
 
 
@@ -339,48 +347,137 @@ def _nz(it, *keys):
     return 0.0
 
 
-def parse_watch(items, ct_map=None):
-    """پارس دیده‌بان CDN به ردیف‌های تمیز. صف از blDs سطح ۱ خوانده می‌شود."""
+def _pick_num(it, *keys):
+    """اولین مقدار غیرصفر از کلیدهایی که همه یک معنی دارند (نه کلیدهایی با معنی متفاوت)."""
+    for k in keys:
+        v = num(it.get(k))
+        if v:
+            return v
+    return 0.0
+
+
+def _pick_int(it, *keys):
+    for k in keys:
+        v = num(it.get(k))
+        if v:
+            return int(v)
+    return 0
+
+
+def _pick_str(it, *keys):
+    for k in keys:
+        v = it.get(k)
+        if v not in (None, ""):
+            return str(v).strip()
+    return ""
+
+
+def _norm_cdn_item(it):
+    """نگاشت ردیف خام دیده‌بان CDN به کلیدهای استاندارد — همان نگاشت MWNewOldMigration خود TSETMC.
+    کلیدهای کوتاه (lva, pdv, pcl, py, pmx, pmn, pMax, pMin, qtj, qtc, ztt) اولویت دارند و
+    کلیدهای بلند فقط جایگزین هم‌معنی خودشان‌اند؛ مثلاً pc (مقدار تغییر) هرگز جای pcl نمی‌نشیند."""
+    bl = it.get("blDs")
+    return {
+        "insCode": str(it.get("insCode") or "").strip(),
+        "insID": _pick_str(it, "insID", "cIsin", "isin"),
+        "lva": _pick_str(it, "lva", "l18", "lVal18AFC", "lVal18"),
+        "lvc": _pick_str(it, "lvc", "l30", "lVal30"),
+        "yVal": _pick_int(it, "yVal", "yval"),
+        "pdv": _pick_num(it, "pdv", "pDrCotVal"),
+        "pcl": _pick_num(it, "pcl", "pClosing"),
+        "py": _pick_num(it, "py", "priceYesterday"),
+        "pmx": _pick_num(it, "pmx", "priceMax", "pmax"),
+        "pmn": _pick_num(it, "pmn", "priceMin", "pmin"),
+        "pMax": _pick_num(it, "pMax", "tmax"),
+        "pMin": _pick_num(it, "pMin", "tmin"),
+        "qtj": _pick_num(it, "qtj", "tvol", "qTotTran5J"),
+        "qtc": _pick_num(it, "qtc", "tval", "qTotCap"),
+        "ztt": _pick_num(it, "ztt", "tno", "zTotTran"),
+        "dEven": _pick_int(it, "dEven"),
+        "hEven": _pick_int(it, "hEven", "heven"),
+        "blDs": bl if isinstance(bl, list) else [],
+    }
+
+
+def merge_watch_items(primary, secondary):
+    """ادغام دو فهرست استانداردشده بر اساس insCode: هر فیلد خالی با مقدار معتبر منبع دیگر پر می‌شود."""
+    by, order = {}, []
+    for it in list(primary or []) + list(secondary or []):
+        code = it.get("insCode") if isinstance(it, dict) else ""
+        if not code:
+            continue
+        if code not in by:
+            by[code] = dict(it)
+            order.append(code)
+            continue
+        cur = by[code]
+        for k in ("lva", "lvc", "insID", "yVal", "pdv", "pcl", "py", "pmx", "pmn",
+                  "pMax", "pMin", "qtj", "qtc", "ztt", "dEven", "hEven", "blDs"):
+            if not cur.get(k) and it.get(k):
+                cur[k] = it[k]
+    return [by[c] for c in order]
+
+
+def watch_quality(rows):
+    """نسبت ردیف‌های دارای قیمت و نسبت ردیف‌های دارای حجم و ارزش معتبر."""
+    if not rows:
+        return 0.0, 0.0
+    n = len(rows)
+    priced = sum(1 for r in rows if num(r.get("last")) > 0 and num(r.get("close")) > 0)
+    traded = sum(1 for r in rows if num(r.get("vol")) > 0 and num(r.get("val")) > 0)
+    return priced / n, traded / n
+
+
+def parse_watch(items, ct_map=None, de=None):
+    """پارس دیده‌بان به ردیف‌های تمیز. ورودی از _norm_cdn_item یا fetch_watch_old رد شده است.
+    صف از blDs سطح ۱ (ردیف n=1) خوانده می‌شود."""
     out = []
     ct_map = ct_map or {}
+    base_de = int(num(de)) if de else 0
     for it in items or []:
         try:
             if not isinstance(it, dict):
                 continue
-            sym = str(it.get("lVal18AFC") or it.get("lva") or "").strip()
             code = str(it.get("insCode") or "").strip()
+            sym = str(it.get("lva") or "").strip()
             if not code or not sym or not is_stock(it):
                 continue
-            last = _nz(it, "pDrCotVal", "pdv", "pl") or _nz(it, "pClosing", "pcl", "pc")
-            close = _nz(it, "pClosing", "pcl", "pc") or last
+            last = num(it.get("pdv"))
+            close = num(it.get("pcl"))
+            if close <= 0:
+                close = last
+            if last <= 0:
+                last = close
             if last <= 0 or close <= 0:
                 continue
-            yest = _nz(it, "priceYesterday", "py") or close
-            # سقف/کف مجاز روز (دامنه نوسان)؛ در دیده‌بان جدید pMax/pMin است، نه کف/سقف معامله‌شده (pmx/pmn)
-            pmax = _nz(it, "pMax", "tmax") or _nz(it, "pmax")
-            pmin = _nz(it, "pMin", "tmin") or _nz(it, "pmin")
-            high = _nz(it, "priceMax", "pmx") or _nz(it, "pmax")
-            low = _nz(it, "priceMin", "pmn") or _nz(it, "pmin")
-            vol = _nz(it, "qTotTran5J", "qtj", "tvol")
-            val = _nz(it, "qTotCap", "qtc", "tval")
-            trades = _nz(it, "zTotTran", "ztt", "tno")
-            d_even = int(_nz(it, "dEven") or 0)
+            yest = num(it.get("py"))
+            # سقف/کف مجاز روز (دامنه نوسان) فقط از pMax/pMin؛ کف/سقف معامله‌شده از pmn/pmx
+            pmax = num(it.get("pMax"))
+            pmin = num(it.get("pMin"))
+            high = num(it.get("pmx"))
+            low = num(it.get("pmn"))
+            vol = num(it.get("qtj"))
+            val = num(it.get("qtc"))
+            trades = num(it.get("ztt"))
+            d_even = int(num(it.get("dEven")) or 0)
             if d_even <= 19000000:
-                # دیده‌بان CDN معمولاً dEven را صفر می‌دهد؛ تاریخ روز معاملاتی جاری جای آن می‌نشیند
-                d_even = last_market_day()
+                # دیده‌بان CDN معمولاً dEven را صفر می‌دهد؛ تاریخ واقعی از GetClosingPriceInfo می‌آید
+                d_even = base_de if base_de > 19000000 else last_market_day()
             h_even = int(num(it.get("hEven")))
-            # بهترین خرید/فروش از blDs
+            # بهترین خرید/فروش سطح ۱ از blDs (مثل کد خود TSETMC: ردیف n=1)
             bid_p = bid_q = ask_p = ask_q = 0.0
-            bl = it.get("blDs") or it.get("blDsList") or []
-            best_n = 99
-            for lv in bl if isinstance(bl, list) else []:
-                if not isinstance(lv, dict):
-                    continue
-                n = num(lv.get("n"), 99)
-                if n < best_n:
-                    best_n = n
-                    bid_p = num(lv.get("pmd")); bid_q = num(lv.get("qmd"))
-                    ask_p = num(lv.get("pmo")); ask_q = num(lv.get("qmo"))
+            bl = it.get("blDs") if isinstance(it.get("blDs"), list) else []
+            lv1 = None
+            if any(isinstance(x, dict) and x.get("n") not in (None, "") for x in bl):
+                for x in bl:
+                    if isinstance(x, dict) and int(num(x.get("n"))) == 1:
+                        lv1 = x
+                        break
+            elif bl and isinstance(bl[0], dict):
+                lv1 = bl[0]
+            if lv1:
+                bid_p = num(lv1.get("pmd")); bid_q = num(lv1.get("qmd"))
+                ask_p = num(lv1.get("pmo")); ask_q = num(lv1.get("qmo"))
             queue = None
             qvol = qp = 0.0
             if pmin > 0 and ask_q > 0 and last <= pmin * 1.0005 and (ask_p <= pmin * 1.0005 or ask_p == 0):
@@ -394,11 +491,11 @@ def parse_watch(items, ct_map=None):
             avg_p = (val / vol) if (vol > 0 and val > 0) else 0.0
             net_i_val = net_i_vol * (avg_p or last)
             out.append({
-                "code": code, "sym": sym, "name": str(it.get("lVal30") or sym).strip(),
+                "code": code, "sym": sym, "name": str(it.get("lvc") or sym).strip(),
                 "last": last, "close": close, "yest": yest, "pmax": pmax, "pmin": pmin,
                 "high": high, "low": low, "trades": trades,
-                "d": round((last / yest - 1) * 100, 2) if yest else 0.0,
-                "dc": round((close / yest - 1) * 100, 2) if yest else 0.0,
+                "d": round((last / yest - 1) * 100, 2) if yest > 0 else None,
+                "dc": round((close / yest - 1) * 100, 2) if yest > 0 else None,
                 "vol": vol, "val": val, "dEven": d_even, "hEven": h_even,
                 "bid_p": bid_p, "bid_q": bid_q, "ask_p": ask_p, "ask_q": ask_q,
                 "queue": queue, "qvol": qvol, "qprice": qp,
@@ -414,25 +511,29 @@ def parse_watch(items, ct_map=None):
 
 
 def fetch_watch():
+    """دیده‌بان CDN با کلیدهای استانداردشده."""
     try:
         d = get_json(CDN + WATCH_Q_STOCK, timeout=10, retries=1)
-        items = d.get("marketwatch") or d.get("marketWatch") or []
-        if sum(1 for it in items if isinstance(it, dict) and is_stock(it)) >= 30:
+        raw = d.get("marketwatch") or d.get("marketWatch") or []
+        items = [_norm_cdn_item(it) for it in raw if isinstance(it, dict)]
+        if sum(1 for it in items if is_stock(it)) >= 30:
             return items
     except Exception:
         pass
     d = get_json(CDN + WATCH_Q_ALL, timeout=15, retries=1)
-    return d.get("marketwatch") or d.get("marketWatch") or []
+    raw = d.get("marketwatch") or d.get("marketWatch") or []
+    return [_norm_cdn_item(it) for it in raw if isinstance(it, dict)]
 
 
 def fetch_watch_list(timeout=25, retries=2):
     """فهرست کامل نمادها از دیده‌بان CDN (سبک، برای تاریخچه)."""
     d = get_json(CDN + WATCH_Q_LIST, timeout=timeout, retries=retries)
-    return d.get("marketwatch") or d.get("marketWatch") or []
+    raw = d.get("marketwatch") or d.get("marketWatch") or []
+    return [_norm_cdn_item(it) for it in raw if isinstance(it, dict)]
 
 
 def fetch_watch_old(with_prices=False):
-    """دیده‌بان نسخهٔ قدیمی TSETMC (منبع جایگزین). با with_prices=True قیمت/حجم/ارزش/دامنه هم برمی‌گردد."""
+    """دیده‌بان نسخهٔ قدیمی TSETMC (منبع جایگزین). خروجی با کلیدهای استانداردشده."""
     last = None
     for url in OLD_WATCH_URLS:
         try:
@@ -450,21 +551,21 @@ def fetch_watch_old(with_prices=False):
                 code = (d.get("ins_code") or "").strip()
                 if not code or not sym:
                     continue
-                if not with_prices:
-                    out.append({"insCode": code, "lVal18AFC": sym,
-                                "lVal30": (d.get("l30") or sym).strip(),
-                                "insID": (d.get("isin") or "").strip()})
-                    continue
-                # ستون‌های قدیمی: pmin/pmax کف و سقف معامله‌شده، tmin/tmax دامنهٔ مجاز
-                out.append({
-                    "insCode": code, "lva": sym, "lvc": (d.get("l30") or sym).strip(),
-                    "insID": (d.get("isin") or "").strip(),
-                    "pdv": d.get("pl"), "pcl": d.get("pc"), "py": d.get("py"), "pf": d.get("pf"),
-                    "pmn": d.get("pmin"), "pmx": d.get("pmax"),
-                    "pMin": d.get("tmin"), "pMax": d.get("tmax"),
-                    "qtj": d.get("tvol"), "qtc": d.get("tval"), "ztt": d.get("tno"),
-                    "hEven": d.get("heven"), "dEven": 0,
-                })
+                item = {"insCode": code, "insID": (d.get("isin") or "").strip(),
+                        "lva": sym, "lvc": (d.get("l30") or sym).strip(),
+                        "yVal": _pick_int(d, "yval"), "dEven": 0,
+                        "hEven": _pick_int(d, "heven"), "blDs": []}
+                if with_prices:
+                    # ستون‌های قدیمی: pmin/pmax کف و سقف معامله‌شده، tmin/tmax دامنهٔ مجاز
+                    item.update({
+                        "pdv": _pick_num(d, "pl"), "pcl": _pick_num(d, "pc"),
+                        "py": _pick_num(d, "py"),
+                        "pmn": _pick_num(d, "pmin"), "pmx": _pick_num(d, "pmax"),
+                        "pMin": _pick_num(d, "tmin"), "pMax": _pick_num(d, "tmax"),
+                        "qtj": _pick_num(d, "tvol"), "qtc": _pick_num(d, "tval"),
+                        "ztt": _pick_num(d, "tno"),
+                    })
+                out.append(item)
             if len(out) >= 30:
                 return out
         except Exception as e:
@@ -475,7 +576,8 @@ def fetch_watch_old(with_prices=False):
 
 
 def parse_ct_all(d):
-    items = (d or {}).get("clientTypeAllDto") or (d or {}).get("clientType") or []
+    items = ((d or {}).get("clientTypeAllDto") or (d or {}).get("clientType")
+             or (d or {}).get("clientTypeAll") or [])
     out = {}
     for it in items:
         try:
@@ -505,12 +607,12 @@ def universe_from_items(items):
         try:
             if not isinstance(it, dict):
                 continue
-            sym = str(it.get("lVal18AFC") or "").strip()
+            sym = str(it.get("lva") or it.get("lVal18AFC") or "").strip()
             code = str(it.get("insCode") or "").strip()
             if not code or not sym or code in seen or not is_stock(it):
                 continue
             seen.add(code)
-            out.append((code, sym, str(it.get("lVal30") or sym).strip()))
+            out.append((code, sym, str(it.get("lvc") or it.get("lVal30") or sym).strip()))
         except Exception:
             continue
     return out
@@ -559,12 +661,12 @@ def fetch_hist(code, days=520):
         for it in items:
             try:
                 d = int(num(it.get("dEven")))
-                c = num(it.get("pClosing")) or num(it.get("pDrCotVal"))
-                v = num(it.get("qTotTran5J"))
-                val = num(it.get("qTotCap"))
-                y = num(it.get("priceYesterday"))
-                hi = num(it.get("priceMax")) or c
-                lo = num(it.get("priceMin")) or c
+                c = _nz(it, "pClosing", "pcl") or _nz(it, "pDrCotVal", "pdv")
+                v = _nz(it, "qTotTran5J", "qtj")
+                val = _nz(it, "qTotCap", "qtc")
+                y = _nz(it, "priceYesterday", "py")
+                hi = _nz(it, "priceMax", "pmx") or c
+                lo = _nz(it, "priceMin", "pmn") or c
                 if d > 19000000 and c > 0:
                     rows.append([d, c, v, val, y, hi, lo])
             except Exception:
@@ -711,6 +813,10 @@ def fetch_blocks(timeout=6):
                             val = num(g("value", "qTotCap", "tval", "val"))
                             if val <= 0 and price > 0:
                                 val = qty * price
+                            if val > 0 and price <= 0:
+                                price = val / qty
+                            if price <= 0 or val <= 0:
+                                continue  # ردیف بدون قیمت/ارزش معتبر نمایش داده نمی‌شود
                             rows.append({"sym": sym, "name": str(g("lVal30", "name") or sym).strip(),
                                          "qty": qty, "price": price, "val_rials": val,
                                          "raw": it})
@@ -884,12 +990,12 @@ def demo_tick():
                 last = pmax
             d = round((last / yest - 1) * 100, 2) if yest else 0
             items.append({
-                "lVal18AFC": sym, "lVal30": name, "insCode": code,
-                "insID": "IRO1DEMO" + str(idx).zfill(3), "dEven": today,
+                "lva": sym, "lvc": name, "insCode": code,
+                "insID": "IRO1DEMO" + str(idx).zfill(3), "yVal": 300, "dEven": today,
                 "hEven": int(now_tehran().strftime("%H%M%S")),
-                "pDrCotVal": last, "pClosing": last, "priceYesterday": yest,
-                "pmax": pmax, "pmin": pmin, "qTotTran5J": vol,
-                "qTotCap": vol * last, "zTotTran": int(vol / 2000) + 100,
+                "pdv": last, "pcl": last, "py": yest,
+                "pmx": pmax, "pmn": pmin, "pMax": pmax, "pMin": pmin,
+                "qtj": vol, "qtc": vol * last, "ztt": int(vol / 2000) + 100,
                 "blDs": [{"n": 1, "pmd": bid_p, "qmd": bid_q, "pmo": ask_p, "qmo": ask_q}],
             })
             ct_map[code] = {"bi_v": bi, "si_v": si, "bn_v": int(vol * 0.1), "sn_v": int(vol * 0.12),
@@ -1278,22 +1384,22 @@ def process_snapshot(rows, ct_map, blocks=None):
                 smart_in.append(srec)
             else:
                 smart_out.append(srec)
-            # جهش حجم
-            avg = avgs.get(code)
-            ratio = (r["vol"] / avg) if avg and avg > 0 else None
-            if ratio is not None:
-                vrec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
-                        "vol_m": round(r["vol"] / 1e6, 2), "avg_m": round(avg / 1e6, 2),
-                        "ratio": round(ratio, 2), "val_hamt": round(r["val"] / HAMT, 2)}
-                vol_rows.append(vrec)
-                if (cfg["alert_vol"] and ratio >= cfg["vol_mult"]
-                        and r["val"] / HAMT >= cfg["vol_min_hamt"]):
-                    if (de, code) not in VOL_ALERTED:
-                        VOL_ALERTED.add((de, code))
-                        msg = f"حجم {sym} به {ratio:.1f} برابر میانگین ۳۰ روزه رسید ({r['vol'] / 1e6:.1f} م سهم در برابر میانگین {avg / 1e6:.1f} م)"
-                        add_alert("volume", sym, name, code, msg,
-                                  data={"ratio": round(ratio, 2), "vol_m": round(r["vol"] / 1e6, 1),
-                                        "avg_m": round(avg / 1e6, 1), "price": r["last"]})
+        # جهش حجم — مستقل از دادهٔ حقیقی/حقوقی (فقط به حجم روز و تاریخچه نیاز دارد)
+        avg = avgs.get(code)
+        ratio = (r["vol"] / avg) if avg and avg > 0 else None
+        if ratio is not None:
+            vrec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
+                    "vol_m": round(r["vol"] / 1e6, 2), "avg_m": round(avg / 1e6, 2),
+                    "ratio": round(ratio, 2), "val_hamt": round(r["val"] / HAMT, 2)}
+            vol_rows.append(vrec)
+            if (cfg["alert_vol"] and ratio >= cfg["vol_mult"]
+                    and r["val"] / HAMT >= cfg["vol_min_hamt"]):
+                if (de, code) not in VOL_ALERTED:
+                    VOL_ALERTED.add((de, code))
+                    msg = f"حجم {sym} به {ratio:.1f} برابر میانگین ۳۰ روزه رسید ({r['vol'] / 1e6:.1f} م سهم در برابر میانگین {avg / 1e6:.1f} م)"
+                    add_alert("volume", sym, name, code, msg,
+                              data={"ratio": round(ratio, 2), "vol_m": round(r["vol"] / 1e6, 1),
+                                    "avg_m": round(avg / 1e6, 1), "price": r["last"]})
         day_snap[code] = {
             "code": code, "sym": sym, "name": name, "dEven": r["dEven"], "price": r["last"],
             "close": r["close"], "yest": r["yest"], "d": r["d"], "dc": r["dc"],
@@ -1368,8 +1474,13 @@ def save_blocks(rows):
             val = num(r.get("val_rials"))
             if val <= 0 and num(r.get("price")) > 0:
                 val = num(r.get("qty")) * num(r.get("price"))
+            pr = num(r.get("price"))
+            if val > 0 and pr <= 0 and num(r.get("qty")) > 0:
+                pr = val / num(r.get("qty"))
+            if val <= 0 or pr <= 0:
+                continue  # عدد ناقص/صفر در جدول بلوکی نمایش داده نمی‌شود
             rec = {"sym": r.get("sym", ""), "name": r.get("name", ""), "qty": num(r.get("qty")),
-                   "price": num(r.get("price")), "val_hamt": round(val / HAMT, 3),
+                   "price": pr, "val_hamt": round(val / HAMT, 3),
                    "time": datetime.now(TZ_TEHRAN).strftime("%H:%M:%S"), "ts": time.time()}
             con.execute("INSERT INTO blocks(h,ts,day,data) VALUES(?,?,?,?)",
                         (key, time.time(), de, json.dumps({"primary": key, "raw": r.get("raw")}, ensure_ascii=False)))
@@ -1419,8 +1530,13 @@ def block_loop():
                             raw = dd.get("raw") or {}
                             if raw:
                                 val = num(raw.get("val_rials")) or num(raw.get("qty")) * num(raw.get("price"))
+                                pr = num(raw.get("price"))
+                                if val > 0 and pr <= 0 and num(raw.get("qty")) > 0:
+                                    pr = val / num(raw.get("qty"))
+                                if val <= 0 or pr <= 0:
+                                    continue
                                 parsed.append({"sym": raw.get("sym", ""), "name": raw.get("name", ""),
-                                               "qty": num(raw.get("qty")), "price": num(raw.get("price")),
+                                               "qty": num(raw.get("qty")), "price": pr,
                                                "val_hamt": round(val / HAMT, 3),
                                                "time": "", "ts": 0})
                         except Exception:
@@ -1435,6 +1551,26 @@ def block_loop():
                 STATE["block_status"] = {"ok": False, "msg": f"خطا: {type(e).__name__}",
                                          "ts": now_tehran().strftime("%H:%M:%S")}
             time.sleep(60)
+
+
+def current_trade_day():
+    """تاریخ واقعی آخرین روز معاملاتی از TSETMC (GetClosingPriceInfo)، کش ۶۰ ثانیه‌ای.
+    اگر در دسترس نبود ۰ برمی‌گردد تا last_market_day جای آن بنشیند."""
+    now = time.time()
+    if now - TRADE_DAY["ts"] < 60:
+        return TRADE_DAY["day"]
+    codes = ["46348559193224090"]
+    u = next(iter(UNIVERSE), "")
+    if u and u not in codes:
+        codes.append(u)
+    day = 0
+    for code in codes:
+        q = fetch_closing_info(code)
+        if q and int(num(q.get("de"))) > 19000000:
+            day = int(num(q.get("de")))
+            break
+    TRADE_DAY.update(day=day, ts=now)
+    return day
 
 
 def monitor_loop():
@@ -1464,20 +1600,31 @@ def monitor_loop():
                 ct = {}
                 with LOCK:
                     STATE["status"] = f"دیده‌بان رسید ولی حقیقی/حقوقی خطا داد ({type(e).__name__})"
-            rows = parse_watch(items, ct)
+            td = current_trade_day()
+            rows = parse_watch(items, ct, de=td)
             src = "CDN"
-            if len(rows) < 30:
-                # منبع جایگزین: دیده‌بان نسخهٔ قدیمی TSETMC
+            # کنترل کیفیت: اگر ردیف کم آمد یا حجم/ارزش صفر بود، منبع قدیمی TSETMC هم خوانده و ادغام می‌شود
+            _qp, q_traded = watch_quality(rows)
+            if len(rows) < 30 or (rows and q_traded < 0.2):
                 try:
-                    alt = parse_watch(fetch_watch_old(with_prices=True), ct)
-                    if len(alt) > len(rows):
-                        rows = alt
-                        src = "قدیمی"
+                    old_items = fetch_watch_old(with_prices=True)
+                    if old_items:
+                        merged = parse_watch(merge_watch_items(items, old_items), ct, de=td)
+                        if len(merged) > len(rows) or (merged and watch_quality(merged)[1] > q_traded):
+                            rows = merged
+                            src = "CDN+قدیمی" if items else "قدیمی"
                 except Exception:
                     pass
             process_snapshot(rows, ct)
+            _qp, q_traded = watch_quality(rows)
             with LOCK:
-                STATE["status"] = (f"داده زنده TSETMC ({src})" if rows else "دیده‌بان خالی بود")
+                if rows:
+                    note = "" if q_traded >= 0.2 else " — حجم/ارزش در دسترس نیست"
+                    STATE["status"] = f"داده زنده TSETMC ({src}){note}"
+                    STATE["source"] = src
+                else:
+                    STATE["status"] = "دیده‌بان خالی بود"
+                    STATE["source"] = "—"
                 STATE["phase"] = "live"
             # پیش‌بارگذاری تاریخچه در روز جدید یا اگر انجام نشده
             maybe_start_prefetch(auto=True)
@@ -2348,7 +2495,7 @@ def live_payload(since=0):
     with LOCK:
         st = {k: STATE.get(k) for k in ("status", "last_update", "market_open", "stocks", "counts",
                                         "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
-                                        "blocks", "block_status")}
+                                        "blocks", "block_status", "source")}
         st["alerts_recent"] = [a for a in STATE.get("alerts_recent", []) if a["id"] > since][:30] if since else STATE.get("alerts_recent", [])[:50]
         st["max_alert_id"] = STATE.get("max_alert_id", 0)
         st["day_ready"] = len(STATE.get("day") or {})
@@ -2365,7 +2512,8 @@ def run_diag():
     res = []
     test_code = next(iter(UNIVERSE), "46348559193224090")
     tests = [
-        ("دیده‌بان بازار (GetMarketWatch + صف)", lambda: (lambda items: (len(items), f"{len(parse_watch(items))} سهم"))(fetch_watch())),
+        ("دیده‌بان بازار (GetMarketWatch)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش"))(parse_watch(fetch_watch()))),
+        ("دیده‌بان نسخهٔ قدیمی (MarketWatchPlus)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش"))(parse_watch(fetch_watch_old(with_prices=True)))),
         ("قیمت امروز نماد (GetClosingPriceInfo)", lambda: (lambda q: (1 if q else 0, f"حجم {int(num((q or {}).get('vol'))):,}"))(fetch_closing_info(test_code))),
         ("حقیقی/حقوقی همه (GetClientTypeAll)", lambda: (lambda d: (len(d), "ok"))(fetch_ct_all())),
         ("تاریخچه روزانه (GetClosingPriceDailyList)", lambda: (lambda j: (len(j.get('closingPriceDaily') or []), "ok"))(get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/{test_code}/5", timeout=15, retries=0))),

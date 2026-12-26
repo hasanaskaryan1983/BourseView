@@ -596,7 +596,7 @@ function renderLive() {
   // blocks
   const bs = live.block_status || {};
   $("#blkStatus").textContent = bs.ok ? ("آخرین بررسی: " + (bs.ts || "—")) : "";
-  const blks = live.blocks || [];
+  const blks = (live.blocks || []).filter(b => Number(b.qty) > 0 && Number(b.price) > 0 && Number(b.val_hamt) > 0);
   if (bs.ok && blks.length) {
     $("#blockBody").innerHTML = table(["نماد", "حجم (م سهم)", "قیمت", "ارزش (همت)", "زمان"],
       blks.slice().reverse().slice(0, 30).map(b => "<tr class='row' data-code='" + esc((live.day_blocks && live.day_blocks[b.sym]) || "") + "'><td class='sym'><b>" + esc(b.sym) + "</b><small>" + esc(b.name || "") + "</small></td><td>" + faNum((b.qty || 0) / 1e6, 2) + "</td><td>" + faPrice(b.price) + "</td><td class='gd'>" + faNum(b.val_hamt, 2) + "</td><td>" + esc(b.time || "—") + "</td></tr>"));
@@ -616,7 +616,7 @@ function renderHeader() {
   mb.textContent = live.market_open ? "بازار باز" : "بازار بسته";
   mb.className = "pill " + (live.market_open ? "open" : "closed");
   $("#demoBadge").classList.toggle("hidden", !live.demo);
-  $("#updBadge").textContent = "آخرین به‌روزرسانی: " + (live.last_update || "—") + " | ساعت تهران " + (live.now || "");
+  $("#updBadge").textContent = "آخرین به‌روزرسانی: " + (live.last_update || "—") + (live.source ? " | منبع: " + live.source : "") + " | ساعت تهران " + (live.now || "");
   const prep = live.prep || {};
   let ptxt = "تاریخچه: ";
   if (prep.status === "running") ptxt += "در حال آماده‌سازی " + faNum(prep.done || 0) + "/" + faNum(prep.total || 0);
