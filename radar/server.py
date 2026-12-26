@@ -43,7 +43,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "7"
+APP_VER = "8"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -1392,6 +1392,7 @@ def process_snapshot(rows, ct_map, blocks=None):
                         add_alert(kind, sym, name, code, msg,
                                   data={"drop_pct": round(drop * 100, 1), "absorbed_hamt": round(absorbed / HAMT, 2),
                                         "queue_left_m": round(qv / 1e6, 1), "price": r["last"],
+                                        "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"],
                                         "window_s": cfg["queue_window"]})
             dropping = bool(drop is not None and drop * 100 >= cfg["queue_drop_pct"] and absorbed / HAMT >= cfg["queue_min_hamt"])
             rec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
@@ -1423,7 +1424,8 @@ def process_snapshot(rows, ct_map, blocks=None):
                             add_alert(kind, sym, name, code, msg,
                                       data={"absorbed_hamt": round(absorbed / HAMT, 2), "price": last_q[2],
                                             "last_queue_m": round(last_q[1] / 1e6, 1),
-                                            "vol_added_m": round(vol_added / 1e6, 1)})
+                                            "vol_added_m": round(vol_added / 1e6, 1),
+                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
                 dq.clear()
         # پول حقیقی
         net_h = r["net_i_hamt"]
@@ -1444,12 +1446,14 @@ def process_snapshot(rows, ct_map, blocks=None):
                         if cooldown_ok((code, "smart_in"), 900):
                             msg = f"ورود پول حقیقی به {sym}: {delta:.2f} همت در {cfg['smart_window']} ثانیه (خالص امروز {net_h:.2f} همت)"
                             add_alert("smart_in", sym, name, code, msg,
-                                      data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"]})
+                                      data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"],
+                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
                     elif delta < 0 and net_h < 0:
                         if cooldown_ok((code, "smart_out"), 900):
                             msg = f"خروج پول حقیقی از {sym}: {abs(delta):.2f} همت در {cfg['smart_window']} ثانیه (خالص امروز {net_h:.2f} همت)"
                             add_alert("smart_out", sym, name, code, msg,
-                                      data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"]})
+                                      data={"delta_hamt": round(delta, 2), "net_hamt": round(net_h, 2), "price": r["last"],
+                                            "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
             srec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
                     "net_hamt": net_h, "delta_hamt": round(delta, 2) if delta is not None else None,
                     "ratio": r["ratio_i"], "bi_v": r["bi_v"], "si_v": r["si_v"]}
@@ -1473,7 +1477,8 @@ def process_snapshot(rows, ct_map, blocks=None):
                     msg = f"حجم {sym} به {ratio:.1f} برابر میانگین ۳۰ روزه رسید ({r['vol'] / 1e6:.1f} م سهم در برابر میانگین {avg / 1e6:.1f} م)"
                     add_alert("volume", sym, name, code, msg,
                               data={"ratio": round(ratio, 2), "vol_m": round(r["vol"] / 1e6, 1),
-                                    "avg_m": round(avg / 1e6, 1), "price": r["last"]})
+                                    "avg_m": round(avg / 1e6, 1), "price": r["last"],
+                                    "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]})
         day_snap[code] = {
             "code": code, "sym": sym, "name": name, "dEven": r["dEven"], "price": r["last"],
             "close": r["close"], "yest": r["yest"], "d": r["d"], "dc": r["dc"],

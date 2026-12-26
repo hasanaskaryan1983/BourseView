@@ -218,7 +218,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۷</span>
+  <span id="verBadge" class="pill">نسخه ۸</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -297,8 +297,13 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <!-- alerts + settings -->
   <section id="tab-alerts" class="tab">
     <div class="card">
+      <div class="ch"><h2>کادرهای هشدار</h2><span class="muted" id="alertBoardDay"></span></div>
+      <p class="hint">روی هر کادر بزنید تا نمادهای آن دسته را ببینید. حجم به ترتیب نسبت به میانگین ۳۰ روزه (بزرگ‌ترین بالا) و کنار ضریب تنظیمات؛ ورود و خروج پول به ترتیب مبلغ و نسبت به ارزش معاملات امروز، با نمایش ارزش امروز هر سهم.</p>
+      <div class="stats" id="alertBoard"><div class="empty"><span class="loader"></span> در حال بارگذاری…</div></div>
+    </div>
+    <div class="card">
       <div class="ch"><h2>هشدارهای ثبت‌شده</h2><button id="refreshAlerts">به‌روزرسانی</button></div>
-      <p class="hint">روی هر هشدار بزنید تا دلایل عددی آن را ببینید. هشدارهای بلوکی فقط برای سهام است؛ صندوق‌ها نمایش داده نمی‌شوند.</p>
+      <p class="hint">هشدارهای جهش حجم در کادر «جهش حجم» بالای صفحه هستند تا بقیهٔ هشدارها زیر آن‌ها پنهان نشوند. روی هر هشدار بزنید تا دلایل عددی آن را ببینید. هشدارهای بلوکی فقط برای سهام است؛ صندوق‌ها نمایش داده نمی‌شوند.</p>
       <div id="alertsBody"><div class="empty"><span class="loader"></span> در حال بارگذاری…</div></div>
     </div>
     <div class="card">
@@ -740,6 +745,8 @@ function renderLive() {
   }
 }
 document.addEventListener("click", (e) => {
+  const abx = e.target.closest(".stat[data-abox]");
+  if (abx) { openAlertBox(abx.dataset.abox); return; }
   const cd = e.target.closest(".stat[data-card]");
   if (cd) { openCardList(cd.dataset.card); return; }
   const tr = e.target.closest("tr.row");
@@ -1061,15 +1068,181 @@ function renderRsiSection() {
 
 /* ---------- alerts / settings / diag ---------- */
 let alertsLoading = false;
+let alertInfo = {};
+let alertBoardDay = "";
+const abSort = {smart_in: "rel", smart_out: "rel"};
+const ABOX = {
+  volume: {kind: "volume", icon: "📊", label: "جهش حجم", cls: "or", empty: "هشدار جهش حجمی برای این روز ثبت نشده است."},
+  sell_collect: {kind: "sell_collect", icon: "🔻", label: "جمع شدن صف فروش", cls: "pos", empty: "هشدار جمع شدن صف فروش برای این روز ثبت نشده است."},
+  smart_in: {kind: "smart_in", icon: "💰", label: "ورود پول حقیقی", cls: "pos", empty: "هشدار ورود پول حقیقی برای این روز ثبت نشده است."},
+  smart_out: {kind: "smart_out", icon: "💸", label: "خروج پول حقیقی", cls: "neg", empty: "هشدار خروج پول حقیقی برای این روز ثبت نشده است."}
+};
+function faDay(de) {
+  const ds = String(de || "");
+  return ds.length === 8 ? faNum(Number(ds.slice(4, 6))) + "/" + faNum(Number(ds.slice(6, 8))) : ds;
+}
+function abVal(a) {
+  const d = a.data || {};
+  if (d.val_hamt !== undefined && d.val_hamt !== null && d.val_hamt !== "") return Number(d.val_hamt);
+  const it = alertInfo[a.code];
+  return it && it.val_hamt !== undefined && it.val_hamt !== null ? Number(it.val_hamt) : null;
+}
+function abDelta(a) {
+  const d = a.data || {};
+  return d.delta_hamt === undefined || d.delta_hamt === null ? null : Number(d.delta_hamt);
+}
+function abRel(a) {
+  const dl = abDelta(a), v = abVal(a);
+  if (dl === null || v === null || v <= 0) return null;
+  return dl / v * 100;
+}
+function abPrice(a) {
+  const d = a.data || {};
+  return (d.price !== undefined && d.price) ? d.price : (alertInfo[a.code] || {}).price;
+}
+function abChg(a) {
+  const d = a.data || {};
+  if (d.d !== undefined && d.d !== null) return d.d;
+  const it = alertInfo[a.code];
+  return it ? it.d : null;
+}
+function abItems(kind) {
+  const seen = new Set(), out = [];
+  alertsList.forEach(a => {
+    if (a.kind !== kind) return;
+    if (alertBoardDay && a.day !== alertBoardDay) return;
+    const k = a.code || a.sym || "";
+    if (!k || seen.has(k)) return;
+    seen.add(k); out.push(a);
+  });
+  const dnum = (a, f) => { const v = (a.data || {})[f]; return (v === undefined || v === null || isNaN(Number(v))) ? 0 : Number(v); };
+  if (kind === "volume") out.sort((x, y) => dnum(y, "ratio") - dnum(x, "ratio"));
+  else if (kind === "sell_collect") out.sort((x, y) => dnum(y, "absorbed_hamt") - dnum(x, "absorbed_hamt"));
+  else if (kind === "smart_in") {
+    if (abSort.smart_in === "rel") out.sort((x, y) => {
+      const rx = abRel(x), ry = abRel(y);
+      if (rx === null && ry === null) return dnum(y, "delta_hamt") - dnum(x, "delta_hamt");
+      if (rx === null) return 1;
+      if (ry === null) return -1;
+      return ry - rx;
+    });
+    else out.sort((x, y) => dnum(y, "delta_hamt") - dnum(x, "delta_hamt"));
+  } else if (kind === "smart_out") {
+    if (abSort.smart_out === "rel") out.sort((x, y) => {
+      const rx = abRel(x), ry = abRel(y);
+      if (rx === null && ry === null) return dnum(x, "delta_hamt") - dnum(y, "delta_hamt");
+      if (rx === null) return 1;
+      if (ry === null) return -1;
+      return rx - ry;
+    });
+    else out.sort((x, y) => dnum(x, "delta_hamt") - dnum(y, "delta_hamt"));
+  }
+  return out;
+}
+function renderAlertBoard() {
+  const el = $("#alertBoard"); if (!el) return;
+  if (alertsList.length && alertsList[0].day) alertBoardDay = alertsList[0].day;
+  $("#alertBoardDay").textContent = alertBoardDay ? ("روز " + faDay(alertBoardDay)) : "";
+  if (!alertsList.length) { el.innerHTML = "<div class='empty' style='grid-column:1/-1'>هنوز هشداری ثبت نشده است.</div>"; return; }
+  el.innerHTML = Object.keys(ABOX).map(k => {
+    const def = ABOX[k];
+    const items = abItems(def.kind);
+    const top = items[0];
+    let sub = items.length ? "" : "موردی نیست";
+    if (top) {
+      const d = top.data || {};
+      if (k === "volume") sub = esc(top.sym) + " " + faNum(d.ratio, 1) + "×";
+      else if (k === "sell_collect") sub = esc(top.sym) + " " + faHmt(d.absorbed_hamt) + " همت";
+      else {
+        const dl = abDelta(top);
+        sub = esc(top.sym) + " " + (dl === null ? "—" : (dl >= 0 ? "+" : "−") + faHmt(Math.abs(dl)) + " همت");
+        const rl = abRel(top);
+        if (rl !== null) sub += " (" + faNum(Math.abs(rl), 1) + "٪ ارزش)";
+      }
+      if (items.length > 1) sub += " + " + faNum(items.length - 1) + " نماد";
+    }
+    return "<div class='stat' data-abox='" + k + "' role='button' tabindex='0'><b class='" + def.cls + "'>" + faNum(items.length) + "</b><span>" + def.icon + " " + def.label + "</span><div class='sub'>" + sub + "</div></div>";
+  }).join("");
+}
+function openAlertBox(kind) {
+  const def = ABOX[kind]; if (!def) return;
+  const m = $("#modal");
+  const items = abItems(def.kind);
+  let h = "<h2 style='margin:4px 0 2px;font-size:16px'>" + def.icon + " " + esc(def.label) + " <span class='muted' style='font-weight:400'>(" + faNum(items.length) + " نماد)</span></h2>";
+  h += "<div class='muted'>" + (alertBoardDay ? ("روز " + esc(faDay(alertBoardDay))) : "") + " — مرتب‌شده بر اساس مهم‌ترین مقدار. روی هر ردیف بزنید تا جزئیات نماد باز شود.</div>";
+  if (!items.length) {
+    h += emptyBox(def.empty);
+    $("#modalBody").innerHTML = h; m.classList.remove("hidden"); return;
+  }
+  const pcell = (a) => faPrice(abPrice(a)) + "<small class='" + clsPct(abChg(a)) + "'>" + faPct(abChg(a)) + "</small>";
+  if (kind === "volume") {
+    const mult = Number((cfg || {}).vol_mult) || Number(((live || {}).cfg || {}).vol_mult) || 2;
+    h += table(["نماد", "قیمت / تغییر", "امروز / میانگین ۳۰ روزه (م)", "نسبت", "چند برابر ضریب", "ارزش امروز (همت)", "زمان"], items.map(a => {
+      const d = a.data || {};
+      const ratio = Number(d.ratio) || 0;
+      const v = abVal(a);
+      const times = ratio / mult;
+      return "<tr class='row' data-code='" + esc(a.code) + "'>" + symCell(a.code, a.sym, a.name) +
+        "<td>" + pcell(a) + "</td>" +
+        "<td>" + faNum(d.vol_m, 1) + "<small>" + faNum(d.avg_m, 1) + "</small></td>" +
+        "<td><b class='or'>" + faNum(ratio, 2) + "×</b></td>" +
+        "<td>" + (times >= 1 ? "<span class='badge orange'>" + faNum(times, 1) + "× ضریب</span>" : faNum(times, 1) + "× ضریب") + "</td>" +
+        "<td>" + (v === null ? "—" : faHmt(v)) + "</td>" +
+        "<td>" + esc(a.time || "—") + "</td></tr>";
+    }));
+  } else if (kind === "sell_collect") {
+    h += table(["نماد", "قیمت / تغییر", "کاهش صف", "ارزش جمع‌شده (همت)", "ارزش امروز (همت)", "زمان"], items.map(a => {
+      const d = a.data || {};
+      const v = abVal(a);
+      return "<tr class='row' data-code='" + esc(a.code) + "'>" + symCell(a.code, a.sym, a.name) +
+        "<td>" + pcell(a) + "</td>" +
+        "<td class='pos'><b>" + (d.drop_pct === undefined ? "—" : faNum(d.drop_pct, 1) + "٪") + "</b></td>" +
+        "<td class='pos'><b>" + faHmt(d.absorbed_hamt) + "</b></td>" +
+        "<td>" + (v === null ? "—" : faHmt(v)) + "</td>" +
+        "<td>" + esc(a.time || "—") + "</td></tr>";
+    }));
+  } else {
+    const mode = abSort[kind] || "rel";
+    h += "<div class='chips' id='abSort'><button data-s='rel'" + (mode === "rel" ? " class='on'" : "") + ">ترتیب: نسبت به ارزش امروز (٪)</button><button data-s='amount'" + (mode === "amount" ? " class='on'" : "") + ">ترتیب: مبلغ تغییر پنجره (همت)</button></div>";
+    h += table(["نماد", "قیمت / تغییر", "تغییر پنجره (همت)", "خالص امروز (همت)", "ارزش امروز (همت)", "درصد تغییر به ارزش", "زمان"], items.map(a => {
+      const d = a.data || {};
+      const dl = abDelta(a), net = (d.net_hamt === undefined || d.net_hamt === null) ? null : Number(d.net_hamt);
+      const rl = abRel(a), v = abVal(a);
+      return "<tr class='row' data-code='" + esc(a.code) + "'>" + symCell(a.code, a.sym, a.name) +
+        "<td>" + pcell(a) + "</td>" +
+        "<td class='" + (dl === null ? "" : dl >= 0 ? "pos" : "neg") + "'><b>" + (dl === null ? "—" : (dl >= 0 ? "+" : "−") + faHmt(Math.abs(dl))) + "</b></td>" +
+        "<td class='" + (net === null ? "" : net >= 0 ? "pos" : "neg") + "'>" + (net === null ? "—" : faHmt(net)) + "</td>" +
+        "<td>" + (v === null ? "—" : faHmt(v)) + "</td>" +
+        "<td class='" + (rl === null ? "" : rl >= 0 ? "pos" : "neg") + "'>" + (rl === null ? "—" : faPct(rl)) + "</td>" +
+        "<td>" + esc(a.time || "—") + "</td></tr>";
+    }));
+    h += "<p class='hint'>ارزش امروز = ارزش معاملات امروز سهم. سهم کوچکی که ۱۰ میلیارد ورود/خروج پول دارد ممکن است نسبت به ارزشش مهم‌تر از سهم بزرگی با مبلغ بیشتر باشد؛ با دکمه‌های بالا ترتیب را عوض کنید.</p>";
+  }
+  $("#modalBody").innerHTML = h;
+  m.classList.remove("hidden");
+  const sb = $("#abSort");
+  if (sb) sb.onclick = (e) => { const b = e.target.closest("button"); if (!b) return; abSort[kind] = b.dataset.s; openAlertBox(kind); };
+}
 async function loadAlerts() {
   alertsLoading = true;
   try {
-    const r = await fetchT("/api/alerts?limit=200", {cache: "no-store"}, 15000);
-    const j = await r.json();
+    const [ra, rs] = await Promise.all([
+      fetchT("/api/alerts?limit=500", {cache: "no-store"}, 15000),
+      fetchT("/api/scan/stocks", {cache: "no-store"}, 15000).catch(() => null)
+    ]);
+    const j = await ra.json();
+    if (rs && rs.ok) {
+      try {
+        const sj = await rs.json();
+        const info = {};
+        (sj.items || []).forEach(it => { info[it.code] = it; });
+        alertInfo = info;
+      } catch (e) {}
+    }
     const map = {};
     (alertsList || []).forEach(a => map[a.id] = a);
     (j.alerts || []).forEach(a => map[a.id] = a);
-    alertsList = Object.values(map).sort((a, b) => b.id - a.id).slice(0, 300);
+    alertsList = Object.values(map).sort((a, b) => b.id - a.id).slice(0, 500);
     renderAlerts();
   } catch (e) {
     $("#alertsBody").innerHTML = emptyBox("خطا در بارگذاری هشدارها: " + esc(e.message));
@@ -1077,13 +1250,15 @@ async function loadAlerts() {
   alertsLoading = false;
 }
 function renderAlerts() {
+  renderAlertBoard();
   const el = $("#alertsBody");
   if (!alertsList.length) { el.innerHTML = emptyBox("هنوز هشداری ثبت نشده است. وقتی بازار باز باشد و صف/پول حقیقی/حجم/بلوک شرایط هشدار را داشته باشد، اینجا می‌آید."); return; }
-  el.innerHTML = alertsList.slice(0, 200).map(a => {
+  const feed = alertsList.filter(a => a.kind !== "volume").slice(0, 200);
+  if (!feed.length) { el.innerHTML = emptyBox("امروز هشداری جز جهش حجم ثبت نشده است؛ هشدارهای جهش حجم در کادر «جهش حجم» بالای صفحه هستند."); return; }
+  el.innerHTML = feed.map(a => {
     const cl = ALERT_CLASS[a.kind] || "blue";
     const ic = a.kind === "sell_collect" ? "🔻" : a.kind === "buy_collapse" ? "🔺" : a.kind === "smart_in" ? "💰" : a.kind === "smart_out" ? "💸" : a.kind === "volume" ? "📊" : "🧱";
-    const ds = String(a.day || "");
-    const dstr = ds.length === 8 ? faNum(Number(ds.slice(4,6))) + "/" + faNum(Number(ds.slice(6,8))) : "";
+    const dstr = faDay(a.day);
     return "<div class='alertItem " + cl + "' data-id='" + esc(a.id) + "' style='cursor:pointer'><div class='ic'>" + ic + "</div><div class='tx'><b>" + esc(ALERT_LABELS[a.kind] || a.kind) + " — " + esc(a.sym || "") + "</b><small>" + esc(a.msg || "") + "</small></div><div class='tm'>" + esc(dstr) + " " + esc(a.time || "") + "</div></div>";
   }).join("");
 }
