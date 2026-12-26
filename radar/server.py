@@ -158,6 +158,16 @@ def day_str(dt=None):
     return (dt or now_tehran()).strftime("%Y-%m-%d")
 
 
+def last_market_day(dt=None):
+    """آخرین روز کاری (شنبه تا چهارشنبه) تا امروز؛ برای وقتی دیده‌بان تاریخ نمی‌دهد."""
+    dt = dt or now_tehran()
+    for _ in range(7):
+        if dt.weekday() not in (3, 4):
+            return int(dt.strftime("%Y%m%d"))
+        dt = dt - timedelta(days=1)
+    return int(dt.strftime("%Y%m%d"))
+
+
 def num(x, default=0.0):
     try:
         v = float(str(x).replace(",", "").strip())
@@ -342,6 +352,9 @@ def parse_watch(items, ct_map=None):
             vol = num(it.get("qTotTran5J"))
             val = num(it.get("qTotCap"))
             d_even = int(num(it.get("dEven")))
+            if d_even <= 19000000:
+                # دیده‌بان CDN معمولاً dEven را صفر می‌دهد؛ تاریخ روز معاملاتی جاری جای آن می‌نشیند
+                d_even = last_market_day()
             h_even = int(num(it.get("hEven")))
             # بهترین خرید/فروش از blDs
             bid_p = bid_q = ask_p = ask_q = 0.0
@@ -1260,6 +1273,8 @@ def process_snapshot(rows, ct_map, blocks=None):
             "close": r["close"], "yest": r["yest"], "d": r["d"], "dc": r["dc"],
             "vol": r["vol"], "val": r["val"], "dEven": r["dEven"],
             "net_i_hamt": net_h, "net_i_val": r["net_i_val"], "net_i_vol": r["net_i_vol"],
+            "bi_v": r.get("bi_v", 0.0), "si_v": r.get("si_v", 0.0), "bn_v": r.get("bn_v", 0.0),
+            "sn_v": r.get("sn_v", 0.0),
             "yest": r.get("yest", 0),
             "ratio_i": r["ratio_i"], "ct": r["ct"], "pmin": r["pmin"], "pmax": r["pmax"],
             "queue": q, "qvol": qv, "qprice": r["qprice"],
@@ -1513,8 +1528,10 @@ def get_avg30():
         day = None
         with LOCK:
             day = (STATE.get("day") or {}).get(code)
-        today_even = day.get("dEven") if day else None
-        use = [r for r in rws if (not today_even or r[0] < today_even)]
+        today_even = int(num(day.get("dEven"))) if day else 0
+        if today_even <= 19000000:
+            today_even = last_market_day()
+        use = [r for r in rws if r[0] < today_even]
         use = use[-30:]
         use = [r[2] for r in use if num(r[2]) > 0]
         if len(use) >= 5:
@@ -1534,8 +1551,10 @@ def merged_series():
     for code, d in day.items():
         if not isinstance(d, dict):
             continue
-        de = int(d.get("dEven") or 0)
-        if de <= 0:
+        de = int(num(d.get("dEven")))
+        if de <= 19000000:
+            de = last_market_day()
+        if de <= 19000000:
             continue
         names[code] = (d.get("sym", ""), d.get("name", ""))
         rows = list(hist.get(code) or [])
@@ -1546,26 +1565,37 @@ def merged_series():
         yest = num(d.get("yest"))
         hi = num(d.get("pmax"))
         lo = num(d.get("pmin"))
-        if close > 0 and vol > 0 and (not rows or rows[-1][0] < de):
-            rows.append([de, close, vol, val, yest, hi or close, lo or close])
-        elif rows and rows[-1][0] == de and close > 0:
-            old = rows[-1]
-            old_hi = num(old[5]) if len(old) > 5 else 0
-            old_lo = num(old[6]) if len(old) > 6 and num(old[6]) > 0 else 0
-            new_lo = min([x for x in (lo, old_lo) if x > 0] or [close])
-            rows[-1] = [de, close, max(vol, num(old[2])), max(val, num(old[3])),
-                        yest or (num(old[4]) if len(old) > 4 else 0),
-                        max(hi, old_hi) or close, new_lo]
-        if d.get("ct") and d.get("net_i_val") is not None:
-            crows = list(cth.get(code) or [])
-            cth[code] = crows
-            live_ct = (num(d.get("bi_v")) + num(d.get("si_v"))) > 0
-            if not live_ct:
-                continue
-            net_val = num(d.get("net_i_val"))
-            if not crows or int(num(crows[-1][0])) < de:
-                crows.append([de, net_val, num(d.get("net_i_vol"))])
-            # اگر ردیف رسمی امروز از تاریخچهٔ ClientType در پایگاه‌داده هست، آن را با تقریب زنده بازنویسی نکن
+        live_today = False
+        if close > 0 and vol > 0:
+            if rows and int(num(rows[-1][0])) == de:
+                old = rows[-1]
+                old_hi = num(old[5]) if len(old) > 5 else 0
+                old_lo = num(old[6]) if len(old) > 6 and num(old[6]) > 0 else 0
+                new_lo = min([x for x in (lo, old_lo) if x > 0] or [close])
+                rows[-1] = [de, close, max(vol, num(old[2])), max(val, num(old[3])),
+                            yest or (num(old[4]) if len(old) > 4 else 0),
+                            max(hi, old_hi) or close, new_lo]
+                live_today = True
+            elif not rows or int(num(rows[-1][0])) < de:
+                lr = rows[-1] if rows else None
+                # روز تعطیل: دیده‌بان همان دادهٔ آخرین روز معاملاتی را تکرار می‌کند → کندل تکراری نساز
+                if lr and num(lr[1]) == close and num(lr[2]) == vol and num(lr[3]) == val:
+                    pass
+                else:
+                    rows.append([de, close, vol, val, yest, hi or close, lo or close])
+                    live_today = True
+        if not (live_today and d.get("ct") and d.get("net_i_val") is not None):
+            continue
+        crows = list(cth.get(code) or [])
+        cth[code] = crows
+        net_val = num(d.get("net_i_val"))
+        net_vol = num(d.get("net_i_vol"))
+        # ردیف امروز (روز معاملاتی جاری) با دادهٔ زنده به‌روز می‌شود؛ در روز تعطیل ردیف رسمی آخرین روز دست‌نخورده می‌ماند
+        if crows and int(num(crows[-1][0])) == de:
+            if de == int(now_tehran().strftime("%Y%m%d")) and net_val != 0:
+                crows[-1] = [de, net_val, net_vol]
+        elif not crows or int(num(crows[-1][0])) < de:
+            crows.append([de, net_val, net_vol])
     return hist, cth, names
 
 
@@ -1733,7 +1763,7 @@ def _tops_compute(n):
             last = rows[-1]
             sym, name = names.get(code, (code, code))
             out["volume"].append({"code": code, "sym": sym, "name": name,
-                                  "vol_m": round(sum_vol / 1e6, 1), "val_hamt": round(sum_val / HAMT, 2),
+                                  "vol_m": round(sum_vol / 1e6, 1), "val_hamt": round(sum_val / HAMT, 3),
                                   "ret": round(ret, 2) if ret is not None else None,
                                   "price": num(last[1])})
             if ret is not None:
@@ -1761,7 +1791,7 @@ def _tops_compute(n):
                             covered = True
             if covered and win_ct:
                 net = sum(num(c[1]) for c in win_ct) / HAMT
-                rec = {"code": code, "sym": sym, "name": name, "net_hamt": round(net, 2),
+                rec = {"code": code, "sym": sym, "name": name, "net_hamt": round(net, 3),
                        "price": num(last[1]), "ret": round(ret, 2) if ret is not None else None}
                 if net >= 0:
                     out["inflow"].append(rec)
@@ -2014,17 +2044,23 @@ def ind_record(bars, price):
         maxv += 1; raw += 1 if mfi >= 50 else -1
     if r is not None:
         maxv += 1
-        if 50 <= r <= 75:
+        if 50 <= r <= 70:
             raw += 1
-        elif 30 < r < 50:
+        elif 45 <= r < 50 or 70 < r <= 80:
+            pass  # میانه یا اشباع خرید: نشانهٔ روند تازه نیست
+        elif 30 < r < 45 or r > 80:
             raw -= 1
     score = int(round(50 + (raw / maxv * 50))) if maxv else 50
-    if score >= 75:
-        trend = "صعودی قوی"
+    strong_up_ok = bool(adx and adx["adx"] >= 25 and adx["plus"] > adx["minus"]
+                        and r is not None and 50 <= r <= 72)
+    strong_dn_ok = bool(adx and adx["adx"] >= 25 and adx["minus"] > adx["plus"]
+                        and r is not None and r < 50)
+    if score >= 75 and not strong_up_ok:
+        trend = "صعودی"
     elif score >= 58:
         trend = "صعودی"
-    elif score <= 25:
-        trend = "نزولی قوی"
+    elif score <= 25 and not strong_dn_ok:
+        trend = "نزولی"
     elif score <= 42:
         trend = "نزولی"
     else:
@@ -2152,8 +2188,8 @@ def _indicators_compute():
             wrec = ind_record(wb, price)
             wrec.update(code=code, sym=sym, name=name)
             weekly.append(wrec)
-    daily.sort(key=lambda x: (-x["score"], x["rsi"] if x["rsi"] is not None else 999))
-    weekly.sort(key=lambda x: (-x["score"], x["rsi"] if x["rsi"] is not None else 999))
+    daily.sort(key=lambda x: (-x["score"], -(x["rsi"] if x["rsi"] is not None else -1)))
+    weekly.sort(key=lambda x: (-x["score"], -(x["rsi"] if x["rsi"] is not None else -1)))
     return {"daily": daily, "weekly": weekly, "updated": now_tehran().strftime("%H:%M:%S"),
             "hist_count": len(hist), "prep": prep_public()}
 
@@ -2190,7 +2226,7 @@ def symbol_detail(code):
                           "val_hamt": round(num(r[3]) / HAMT, 2),
                           "net_hamt": round(ct_by_day.get(int(r[0]), 0) / HAMT, 2) if int(r[0]) in ct_by_day else None})
     last_rows.reverse()
-    return {"code": code, "sym": sym, "name": name, "price": price,
+    return {"code": code, "sym": sym, "name": name, "price": price, "has_live": bool(d),
             "d": d.get("d"), "vol_m": round(num(d.get("vol")) / 1e6, 2) if d else None,
             "val_hamt": round(num(d.get("val")) / HAMT, 2) if d else None,
             "net_today_hamt": net_today, "ratio_i": d.get("ratio_i"),
