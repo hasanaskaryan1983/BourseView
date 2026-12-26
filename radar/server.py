@@ -43,7 +43,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "10"
+APP_VER = "11"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -2868,7 +2868,8 @@ def compute_board():
             it["id"] = it.get("id") or ("b-" + str(it.get("kind")) + "-" + str(it.get("code")))
         return res
 
-    # جهش حجم: فهرست زندهٔ همهٔ نمادها + هشدارهای همان روز، با فیلتر تنظیمات فعلی
+    # جهش حجم: فقط از آخرین داده زندهٔ دیده‌بان (نه هشدارهای ذخیره‌شدهٔ قبلی روز) تا
+    # نمادی که الان نسبتش زیر آستانه است یا حجمش اصلاح شده، در کادر نماند.
     vol_items = []
     for v in vol_live:
         ratio, val = num(v.get("ratio")), num(v.get("val_hamt"))
@@ -2878,16 +2879,6 @@ def compute_board():
                           "code": v.get("code", ""), "msg": "",
                           "data": {"ratio": ratio, "vol_m": v.get("vol_m"), "avg_m": v.get("avg_m"),
                                    "price": v.get("price"), "d": v.get("d"), "val_hamt": val}})
-    for it in alerts_src:
-        if it["kind"] != "volume":
-            continue
-        dd = it["data"]
-        if dd.get("val_hamt") is None:
-            vv = val_of(it)
-            if vv > 0:
-                dd["val_hamt"] = round(vv, 2)
-        if num(dd.get("ratio")) >= vm and num(dd.get("val_hamt")) >= vmin:
-            vol_items.append(it)
     volume = merge_best(vol_items, lambda it: num((it.get("data") or {}).get("ratio")), lambda a, b: a > b)
     volume.sort(key=lambda it: -num((it.get("data") or {}).get("ratio")))
 
