@@ -34,13 +34,16 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 DATA.mkdir(parents=True, exist_ok=True)
 INDEX_HTML = ROOT / "index.html"
+ICONS_DIR = ROOT / "icons"
+MANIFEST_FILE = ROOT / "manifest.webmanifest"
+SW_FILE = ROOT / "sw.js"
 FONT_PATH = ROOT.parent / "app" / "assets" / "fonts" / "Vazirmatn-Regular.ttf"
 
 DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "5"
+APP_VER = "6"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -2841,7 +2844,29 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send(404, "no font", "text/plain")
             elif path == "/favicon.ico":
-                self._send(204, b"", "image/x-icon")
+                fp = ICONS_DIR / "favicon.ico"
+                if fp.exists():
+                    self._send(200, fp.read_bytes(), "image/x-icon")
+                else:
+                    self._send(204, "", "image/x-icon")
+            elif path == "/manifest.webmanifest":
+                if MANIFEST_FILE.exists():
+                    self._send(200, MANIFEST_FILE.read_bytes(), "application/manifest+json; charset=utf-8")
+                else:
+                    self._json({"error": "manifest missing"}, 404)
+            elif path == "/sw.js":
+                if SW_FILE.exists():
+                    self._send(200, SW_FILE.read_bytes(), "application/javascript; charset=utf-8")
+                else:
+                    self._json({"error": "sw missing"}, 404)
+            elif path.startswith("/icons/"):
+                name = path[len("/icons/"):]
+                ctypes = {".png": "image/png", ".ico": "image/x-icon", ".svg": "image/svg+xml"}
+                fp = (ICONS_DIR / name) if re.fullmatch(r"[A-Za-z0-9._-]+", name or "") else None
+                if fp and fp.exists() and fp.suffix.lower() in ctypes:
+                    self._send(200, fp.read_bytes(), ctypes[fp.suffix.lower()])
+                else:
+                    self._json({"error": "icon not found"}, 404)
             elif path == "/api/live":
                 since = int(num((qs.get("since") or ["0"])[0]))
                 self._json(live_payload(since))

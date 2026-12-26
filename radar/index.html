@@ -4,6 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>رادار بازار</title>
+<meta name="theme-color" content="#070c15">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="رادار">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="48x48" href="/icons/favicon-48.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <style>
 @font-face { font-family: "Vazir"; src: url("/font") format("truetype"); font-weight: 400; font-display: swap; }
 @font-face { font-family: "Vazir"; src: url("/font-med") format("truetype"); font-weight: 500; font-display: swap; }
@@ -43,8 +54,8 @@ code{font-size:10.5px; background:rgba(8,14,25,.7); border:1px solid var(--line)
 .top{position:sticky; top:0; z-index:20; padding:11px 14px 9px; display:flex; align-items:center; justify-content:space-between; gap:10px;
   background:rgba(7,12,21,.82); -webkit-backdrop-filter:blur(16px) saturate(1.3); backdrop-filter:blur(16px) saturate(1.3); border-bottom:1px solid var(--line)}
 .brand{display:flex; align-items:center; gap:10px; min-width:0}
-.logo{width:38px; height:38px; border-radius:12px; background:linear-gradient(135deg,#30d5bf,#4f9cf7); display:grid; place-items:center;
-  font-weight:700; font-size:11px; color:#04121a; flex:none; box-shadow:0 6px 18px -6px rgba(48,213,191,.7), inset 0 1px 0 rgba(255,255,255,.35)}
+.logo{width:38px; height:38px; border-radius:12px; overflow:hidden; flex:none; box-shadow:0 6px 18px -6px rgba(48,213,191,.7), inset 0 1px 0 rgba(255,255,255,.35)}
+.logo img{width:100%; height:100%; display:block; object-fit:cover}
 .brand h1{font-size:15.5px; margin:0; font-weight:700; letter-spacing:-.2px; white-space:nowrap}
 .brand p{margin:0; font-size:10.5px; color:var(--txt2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:190px}
 .hbtns{display:flex; gap:5px; flex:none}
@@ -188,13 +199,14 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
 <body>
 <header class="top">
   <div class="brand">
-    <div class="logo">رادار</div>
+    <div class="logo"><img src="/icons/icon-192.png" alt="رادار بازار" width="38" height="38"></div>
     <div>
       <h1>رادار بازار</h1>
       <p id="subLine">رصد لحظه‌ای صف، پول حقیقی و حجم</p>
     </div>
   </div>
   <div class="hbtns">
+    <button id="installBtn" class="hidden" title="نصب روی صفحهٔ اصلی">نصب</button>
     <button id="soundBtn" title="صدای هشدار">🔔 صدا</button>
     <button id="notifBtn" title="اعلان مرورگر">اعلان</button>
     <button id="diagBtn" title="تست اتصال">تست</button>
@@ -206,7 +218,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۵</span>
+  <span id="verBadge" class="pill">نسخه ۶</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -1139,6 +1151,32 @@ window.addEventListener("error", (ev) => {
     cb.textContent = "خطای صفحه: " + (ev.message || "نامشخص");
   } catch (e) {}
 });
+/* ---------- نصب روی گوشی (افزودن به صفحهٔ اصلی) ---------- */
+let installEvt = null;
+(() => {
+  const btn = $("#installBtn");
+  window.addEventListener("beforeinstallprompt", (ev) => {
+    ev.preventDefault();
+    installEvt = ev;
+    try { if (btn) btn.classList.remove("hidden"); } catch (e) {}
+  });
+  if (btn) btn.onclick = async () => {
+    if (!installEvt) { showSimpleToast("از منوی مرورگر گزینهٔ «افزودن به صفحهٔ اصلی» را بزنید", "green"); return; }
+    installEvt.prompt();
+    try { await installEvt.userChoice; } catch (e) {}
+    installEvt = null;
+    btn.classList.add("hidden");
+  };
+  window.addEventListener("appinstalled", () => {
+    installEvt = null;
+    try { if (btn) btn.classList.add("hidden"); } catch (e) {}
+    showSimpleToast("رادار روی صفحهٔ اصلی نصب شد", "green");
+  });
+  if ("serviceWorker" in navigator) {
+    const reg = () => navigator.serviceWorker.register("/sw.js").catch(() => {});
+    if (document.readyState === "complete") reg(); else window.addEventListener("load", reg);
+  }
+})();
 try { buildChips(); } catch (e) { const cb = $("#connBadge"); cb.classList.remove("hidden"); cb.textContent = "خطای صفحه: " + (e.message || e); }
 pollLive();
 loadAlerts();
