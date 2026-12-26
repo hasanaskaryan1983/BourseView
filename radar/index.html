@@ -221,7 +221,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۹</span>
+  <span id="verBadge" class="pill">نسخه ۱۰</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -301,7 +301,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <section id="tab-alerts" class="tab">
     <div class="card">
       <div class="ch"><h2>کادرهای هشدار</h2><span class="muted" id="alertBoardDay"></span></div>
-      <p class="hint">روی هر کادر بزنید تا نمادهای آن دسته را ببینید. حجم به ترتیب نسبت به میانگین ۳۰ روزه (بزرگ‌ترین بالا) و کنار ضریب تنظیمات؛ ورود و خروج پول به ترتیب مبلغ و نسبت به ارزش معاملات امروز، با نمایش ارزش امروز هر سهم.</p>
+      <p class="hint">روی هر کادر بزنید تا نمادهای آن دسته را ببینید. فیلترها با تنظیمات فعلی شما اعمال می‌شوند: جهش حجم به ترتیب بیشترین نسبت به میانگین ۳۰ روزه؛ صف فروش به ترتیب ارزش جمع‌شده؛ ورود و خروج پول به ترتیب نسبت به ارزش معاملات امروز (یا مبلغ)، با نمایش ارزش امروز هر سهم.</p>
       <div class="stats" id="alertBoard"><div class="empty"><span class="loader"></span> در حال بارگذاری…</div></div>
     </div>
     <div class="card">
@@ -1073,6 +1073,7 @@ function renderRsiSection() {
 let alertsLoading = false;
 let alertInfo = {};
 let alertBoardDay = "";
+let alertBoard = null;
 const abSort = {smart_in: "rel", smart_out: "rel"};
 const ABOX = {
   volume: {kind: "volume", icon: "📊", label: "جهش حجم", cls: "or", empty: "هشدار جهش حجمی برای این روز ثبت نشده است."},
@@ -1110,14 +1111,8 @@ function abChg(a) {
   return it ? it.d : null;
 }
 function abItems(kind) {
-  const seen = new Set(), out = [];
-  alertsList.forEach(a => {
-    if (a.kind !== kind) return;
-    if (alertBoardDay && a.day !== alertBoardDay) return;
-    const k = a.code || a.sym || "";
-    if (!k || seen.has(k)) return;
-    seen.add(k); out.push(a);
-  });
+  const src = (alertBoard && alertBoard.items && alertBoard.items[kind]) ? alertBoard.items[kind] : [];
+  const out = src.slice();
   const dnum = (a, f) => { const v = (a.data || {})[f]; return (v === undefined || v === null || isNaN(Number(v))) ? 0 : Number(v); };
   if (kind === "volume") out.sort((x, y) => dnum(y, "ratio") - dnum(x, "ratio"));
   else if (kind === "sell_collect") out.sort((x, y) => dnum(y, "absorbed_hamt") - dnum(x, "absorbed_hamt"));
@@ -1144,9 +1139,10 @@ function abItems(kind) {
 }
 function renderAlertBoard() {
   const el = $("#alertBoard"); if (!el) return;
-  if (alertsList.length && alertsList[0].day) alertBoardDay = alertsList[0].day;
+  if (alertBoard && alertBoard.day) alertBoardDay = alertBoard.day;
+  else if (alertsList.length && alertsList[0].day) alertBoardDay = alertsList[0].day;
   $("#alertBoardDay").textContent = alertBoardDay ? ("روز " + faDay(alertBoardDay)) : "";
-  if (!alertsList.length) { el.innerHTML = "<div class='empty' style='grid-column:1/-1'>هنوز هشداری ثبت نشده است.</div>"; return; }
+  if (!alertBoard) { el.innerHTML = "<div class='empty' style='grid-column:1/-1'>هنوز داده‌ای برای این کادرها نیست.</div>"; return; }
   el.innerHTML = Object.keys(ABOX).map(k => {
     const def = ABOX[k];
     const items = abItems(def.kind);
@@ -1179,17 +1175,14 @@ function openAlertBox(kind) {
   }
   const pcell = (a) => faPrice(abPrice(a)) + "<small class='" + clsPct(abChg(a)) + "'>" + faPct(abChg(a)) + "</small>";
   if (kind === "volume") {
-    const mult = Number((cfg || {}).vol_mult) || Number(((live || {}).cfg || {}).vol_mult) || 2;
-    h += table(["نماد", "قیمت / تغییر", "امروز / میانگین ۳۰ روزه (م)", "نسبت", "چند برابر ضریب", "ارزش امروز (همت)", "زمان"], items.map(a => {
+    h += table(["نماد", "قیمت / تغییر", "امروز / میانگین ۳۰ روزه (م)", "نسبت به میانگین", "ارزش امروز (همت)", "زمان"], items.map(a => {
       const d = a.data || {};
       const ratio = Number(d.ratio) || 0;
       const v = abVal(a);
-      const times = ratio / mult;
       return "<tr class='row' data-code='" + esc(a.code) + "'>" + symCell(a.code, a.sym, a.name) +
         "<td>" + pcell(a) + "</td>" +
         "<td>" + faNum(d.vol_m, 1) + "<small>" + faNum(d.avg_m, 1) + "</small></td>" +
         "<td><b class='or'>" + faNum(ratio, 2) + "×</b></td>" +
-        "<td>" + (times >= 1 ? "<span class='badge orange'>" + faNum(times, 1) + "× ضریب</span>" : faNum(times, 1) + "× ضریب") + "</td>" +
         "<td>" + (v === null ? "—" : faHmt(v)) + "</td>" +
         "<td>" + esc(a.time || "—") + "</td></tr>";
     }));
@@ -1234,6 +1227,7 @@ async function loadAlerts() {
       fetchT("/api/scan/stocks", {cache: "no-store"}, 15000).catch(() => null)
     ]);
     const j = await ra.json();
+    alertBoard = j.board || null;
     if (rs && rs.ok) {
       try {
         const sj = await rs.json();
@@ -1289,7 +1283,7 @@ $("#saveCfg").onclick = async () => {
   try {
     const r = await fetch("/api/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const j = await r.json();
-    if (j.ok) { cfg = j.cfg; showSimpleToast("تنظیمات ذخیره شد", "green"); }
+    if (j.ok) { cfg = j.cfg; showSimpleToast("تنظیمات ذخیره شد", "green"); loadAlerts(); }
     else showSimpleToast("خطا در ذخیره", "red");
   } catch (e) { showSimpleToast("خطا در ذخیره: " + e.message, "red"); }
 };

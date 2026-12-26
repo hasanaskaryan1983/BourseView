@@ -43,7 +43,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "9"
+APP_VER = "10"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -257,6 +257,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, day INTEGER,
             kind TEXT, sym TEXT, name TEXT, code TEXT, msg TEXT, data TEXT);
         CREATE TABLE IF NOT EXISTS blocks(h TEXT PRIMARY KEY, ts REAL, day INTEGER, data TEXT);
+        CREATE TABLE IF NOT EXISTS signals(day INTEGER, kind TEXT, code TEXT, sym TEXT, name TEXT, ts REAL, score REAL, data TEXT,
+            PRIMARY KEY(day, kind, code));
         """)
     try:
         with db() as con:
@@ -1100,6 +1102,21 @@ def add_alert(kind, sym, name, code, msg, extra=None, data=None):
     return alert
 
 
+def record_signal(kind, sym, name, code, data, score):
+    """بهترین رویداد روز برای هر نماد را با آستانهٔ کف ذخیره می‌کند؛ کادرها با تنظیمات فعلی فیلتر می‌شوند."""
+    ts = time.time()
+    de = day_even()
+    try:
+        with db() as con:
+            con.execute(
+                "INSERT INTO signals(day,kind,code,sym,name,ts,score,data) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(day,kind,code) DO UPDATE SET ts=excluded.ts, sym=excluded.sym, name=excluded.name, "
+                "score=excluded.score, data=excluded.data WHERE excluded.score >= signals.score",
+                (de, kind, code, sym, name, ts, float(score), json.dumps(data, ensure_ascii=False)))
+    except Exception:
+        pass
+
+
 def cooldown_ok(key, seconds):
     t = time.time()
     if t - COOL.get(key, 0) < seconds:
@@ -1382,6 +1399,12 @@ def process_snapshot(rows, ct_map, blocks=None):
             if old and old[3] == q and old[2] > 0 and qv < old[1]:
                 drop = 1 - qv / old[1]
                 absorbed = (old[1] - qv) * r["qprice"]
+                if drop * 100 >= 10 and absorbed / HAMT >= 0.0005:
+                    record_signal("sell_collect" if q == "sell" else "buy_collapse", sym, name, code,
+                                  {"drop_pct": round(drop * 100, 1), "absorbed_hamt": round(absorbed / HAMT, 4),
+                                   "queue_left_m": round(qv / 1e6, 1), "price": r["last"],
+                                   "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"],
+                                   "window_s": cfg["queue_window"]}, absorbed / HAMT)
                 if cfg["alert_queue"] and drop * 100 >= cfg["queue_drop_pct"] and absorbed / HAMT >= cfg["queue_min_hamt"]:
                     kind = "sell_collect" if q == "sell" else "buy_collapse"
                     if cooldown_ok((code, kind), 480):
@@ -1415,6 +1438,12 @@ def process_snapshot(rows, ct_map, blocks=None):
                     vol_added = r["vol"] - last_q[5]
                     kind = "sell_collect" if last_q[3] == "sell" else "buy_collapse"
                     real_trade = vol_added >= max(last_q[1] * 0.2, 1)
+                    if real_trade and absorbed / HAMT >= 0.0005:
+                        record_signal(kind, sym, name, code,
+                                      {"drop_pct": 100.0, "absorbed_hamt": round(absorbed / HAMT, 4),
+                                       "price": last_q[2], "last_queue_m": round(last_q[1] / 1e6, 1),
+                                       "vol_added_m": round(vol_added / 1e6, 1),
+                                       "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, absorbed / HAMT)
                     if cfg["alert_queue"] and absorbed / HAMT >= cfg["queue_min_hamt"] and real_trade:
                         if cooldown_ok((code, kind), 480):
                             if last_q[3] == "sell":
@@ -1441,6 +1470,14 @@ def process_snapshot(rows, ct_map, blocks=None):
                     break
             if oldf:
                 delta = net_h - oldf[1]
+                if delta > 0 and net_h > 0 and delta >= 0.005:
+                    record_signal("smart_in", sym, name, code,
+                                  {"delta_hamt": round(delta, 3), "net_hamt": round(net_h, 3), "price": r["last"],
+                                   "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, delta)
+                elif delta < 0 and net_h < 0 and abs(delta) >= 0.005:
+                    record_signal("smart_out", sym, name, code,
+                                  {"delta_hamt": round(delta, 3), "net_hamt": round(net_h, 3), "price": r["last"],
+                                   "val_hamt": round(r["val"] / HAMT, 2), "d": r["d"]}, abs(delta))
                 if cfg["alert_smart"] and abs(delta) >= cfg["smart_min_hamt"]:
                     if delta > 0 and net_h > 0:
                         if cooldown_ok((code, "smart_in"), 900):
@@ -2767,6 +2804,119 @@ def alerts_from_db(limit=200):
     return out
 
 
+def compute_board():
+    """کادرهای چهارگانه بر اساس تنظیمات فعلی؛ حجم از آخرین داده زنده و بقیه از بهترین رویداد روز."""
+    cfg = cfg_effective()
+    vm = float(cfg["vol_mult"]); vmin = float(cfg["vol_min_hamt"])
+    smin = float(cfg["smart_min_hamt"]); qmin = float(cfg["queue_min_hamt"]); qdrop = float(cfg["queue_drop_pct"])
+    with LOCK:
+        vol_live = list(STATE.get("volume") or [])
+        day_map = dict(STATE.get("day") or {})
+        last_upd = STATE.get("last_update") or ""
+    today = day_even()
+    alerts_src, sig_src = [], []
+    day = today
+    try:
+        with db() as con:
+            r = con.execute("SELECT MAX(day) FROM alerts WHERE kind IN ('volume','sell_collect','smart_in','smart_out')").fetchone()
+            r2 = con.execute("SELECT MAX(day) FROM signals").fetchone()
+            all_days = set()
+            if r and r[0]:
+                all_days.add(int(r[0]))
+            if r2 and r2[0]:
+                all_days.add(int(r2[0]))
+            if vol_live:
+                all_days.add(today)
+            if all_days:
+                day = max(all_days)
+            for kind, sym, name, code, ts, data in con.execute(
+                    "SELECT kind,sym,name,code,ts,data FROM alerts WHERE day=? AND kind IN ('volume','sell_collect','smart_in','smart_out')", (day,)):
+                try:
+                    dd = json.loads(data) if data else {}
+                except Exception:
+                    dd = {}
+                alerts_src.append({"ts": ts, "day": day, "kind": kind, "sym": sym, "name": name, "code": code, "msg": "", "data": dd})
+            for kind, code, sym, name, ts, data in con.execute(
+                    "SELECT kind,code,sym,name,ts,data FROM signals WHERE day=?", (day,)):
+                try:
+                    dd = json.loads(data) if data else {}
+                except Exception:
+                    dd = {}
+                sig_src.append({"ts": ts, "day": day, "kind": kind, "sym": sym, "name": name, "code": code, "msg": "", "data": dd})
+    except Exception:
+        pass
+
+    def val_of(it):
+        dd = it.get("data") or {}
+        v = dd.get("val_hamt")
+        if v is not None and v != "":
+            return num(v)
+        d = day_map.get(it.get("code") or {})
+        return (num(d.get("val")) / HAMT) if isinstance(d, dict) else 0.0
+
+    def merge_best(items, keyfn, better):
+        out = {}
+        for it in items:
+            k = it.get("code") or it.get("sym") or ""
+            if not k:
+                continue
+            if k not in out or better(keyfn(it), keyfn(out[k])):
+                out[k] = it
+        res = list(out.values())
+        for it in res:
+            it["time"] = datetime.fromtimestamp(it["ts"], TZ_TEHRAN).strftime("%H:%M:%S") if it.get("ts") else last_upd
+            it["id"] = it.get("id") or ("b-" + str(it.get("kind")) + "-" + str(it.get("code")))
+        return res
+
+    # جهش حجم: فهرست زندهٔ همهٔ نمادها + هشدارهای همان روز، با فیلتر تنظیمات فعلی
+    vol_items = []
+    for v in vol_live:
+        ratio, val = num(v.get("ratio")), num(v.get("val_hamt"))
+        if ratio < vm or val < vmin:
+            continue
+        vol_items.append({"ts": None, "day": day, "kind": "volume", "sym": v.get("sym", ""), "name": v.get("name", ""),
+                          "code": v.get("code", ""), "msg": "",
+                          "data": {"ratio": ratio, "vol_m": v.get("vol_m"), "avg_m": v.get("avg_m"),
+                                   "price": v.get("price"), "d": v.get("d"), "val_hamt": val}})
+    for it in alerts_src:
+        if it["kind"] != "volume":
+            continue
+        dd = it["data"]
+        if dd.get("val_hamt") is None:
+            vv = val_of(it)
+            if vv > 0:
+                dd["val_hamt"] = round(vv, 2)
+        if num(dd.get("ratio")) >= vm and num(dd.get("val_hamt")) >= vmin:
+            vol_items.append(it)
+    volume = merge_best(vol_items, lambda it: num((it.get("data") or {}).get("ratio")), lambda a, b: a > b)
+    volume.sort(key=lambda it: -num((it.get("data") or {}).get("ratio")))
+
+    sell_src = []
+    smart_in_src, smart_out_src = [], []
+    for it in alerts_src + sig_src:
+        kind = it["kind"]
+        dd = it["data"]
+        if kind == "sell_collect":
+            dr = 100.0 if dd.get("drop_pct") is None else num(dd.get("drop_pct"))
+            if num(dd.get("absorbed_hamt")) >= qmin and dr >= qdrop:
+                sell_src.append(it)
+        elif kind in ("smart_in", "smart_out"):
+            if abs(num(dd.get("delta_hamt"))) >= smin:
+                (smart_in_src if kind == "smart_in" else smart_out_src).append(it)
+    sell = merge_best(sell_src, lambda it: num((it.get("data") or {}).get("absorbed_hamt")), lambda a, b: a > b)
+    sell.sort(key=lambda it: -num((it.get("data") or {}).get("absorbed_hamt")))
+    def sm_key(it):
+        dd = it.get("data") or {}
+        dl, v = num(dd.get("delta_hamt")), val_of(it)
+        return (abs(dl) / v * 100.0) if v > 0 else 0.0
+    sin = merge_best(smart_in_src, lambda it: abs(num((it.get("data") or {}).get("delta_hamt"))), lambda a, b: a > b)
+    sout = merge_best(smart_out_src, lambda it: abs(num((it.get("data") or {}).get("delta_hamt"))), lambda a, b: a > b)
+    sin.sort(key=lambda it: (-sm_key(it), -abs(num((it.get("data") or {}).get("delta_hamt")))))
+    sout.sort(key=lambda it: (-sm_key(it), abs(num((it.get("data") or {}).get("delta_hamt")))))
+    return {"day": day, "items": {"volume": volume[:300], "sell_collect": sell[:300],
+                                "smart_in": sin[:300], "smart_out": sout[:300]}}
+
+
 def _state_snapshot():
     """کپی سبک از STATE (داخل LOCK صدا زده شود)."""
     out = {}
@@ -2944,7 +3094,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(indicators_all())
             elif path == "/api/alerts":
                 limit = int(num((qs.get("limit") or ["200"])[0]))
-                self._json({"alerts": alerts_from_db(limit)})
+                self._json({"alerts": alerts_from_db(limit), "board": compute_board()})
             elif path.startswith("/api/symbol/"):
                 code = path.rsplit("/", 1)[-1]
                 det = symbol_detail(code)
