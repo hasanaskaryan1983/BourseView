@@ -330,6 +330,15 @@ def get_text(url, timeout=20, retries=1):
     raise last
 
 
+def _nz(it, *keys):
+    """اولین کلید با مقدار غیرصفر؛ دیده‌بان CDN فیلدهای بلند را صفر و فیلدهای کوتاه (qtj/qtc/pdv/...) را پر می‌کند."""
+    for k in keys:
+        v = num(it.get(k))
+        if v:
+            return v
+    return 0.0
+
+
 def parse_watch(items, ct_map=None):
     """پارس دیده‌بان CDN به ردیف‌های تمیز. صف از blDs سطح ۱ خوانده می‌شود."""
     out = []
@@ -338,20 +347,24 @@ def parse_watch(items, ct_map=None):
         try:
             if not isinstance(it, dict):
                 continue
-            sym = str(it.get("lVal18AFC") or "").strip()
+            sym = str(it.get("lVal18AFC") or it.get("lva") or "").strip()
             code = str(it.get("insCode") or "").strip()
             if not code or not sym or not is_stock(it):
                 continue
-            last = num(it.get("pDrCotVal")) or num(it.get("pClosing"))
-            close = num(it.get("pClosing")) or last
+            last = _nz(it, "pDrCotVal", "pdv", "pl") or _nz(it, "pClosing", "pcl", "pc")
+            close = _nz(it, "pClosing", "pcl", "pc") or last
             if last <= 0 or close <= 0:
                 continue
-            yest = num(it.get("priceYesterday")) or close
-            pmax = num(it.get("pmax") or it.get("pMax"))
-            pmin = num(it.get("pmin") or it.get("pMin"))
-            vol = num(it.get("qTotTran5J"))
-            val = num(it.get("qTotCap"))
-            d_even = int(num(it.get("dEven")))
+            yest = _nz(it, "priceYesterday", "py") or close
+            # سقف/کف مجاز روز (دامنه نوسان)؛ در دیده‌بان جدید pMax/pMin است، نه کف/سقف معامله‌شده (pmx/pmn)
+            pmax = _nz(it, "pMax", "tmax") or _nz(it, "pmax")
+            pmin = _nz(it, "pMin", "tmin") or _nz(it, "pmin")
+            high = _nz(it, "priceMax", "pmx") or _nz(it, "pmax")
+            low = _nz(it, "priceMin", "pmn") or _nz(it, "pmin")
+            vol = _nz(it, "qTotTran5J", "qtj", "tvol")
+            val = _nz(it, "qTotCap", "qtc", "tval")
+            trades = _nz(it, "zTotTran", "ztt", "tno")
+            d_even = int(_nz(it, "dEven") or 0)
             if d_even <= 19000000:
                 # دیده‌بان CDN معمولاً dEven را صفر می‌دهد؛ تاریخ روز معاملاتی جاری جای آن می‌نشیند
                 d_even = last_market_day()
@@ -383,6 +396,7 @@ def parse_watch(items, ct_map=None):
             out.append({
                 "code": code, "sym": sym, "name": str(it.get("lVal30") or sym).strip(),
                 "last": last, "close": close, "yest": yest, "pmax": pmax, "pmin": pmin,
+                "high": high, "low": low, "trades": trades,
                 "d": round((last / yest - 1) * 100, 2) if yest else 0.0,
                 "dc": round((close / yest - 1) * 100, 2) if yest else 0.0,
                 "vol": vol, "val": val, "dEven": d_even, "hEven": h_even,
@@ -417,8 +431,8 @@ def fetch_watch_list(timeout=25, retries=2):
     return d.get("marketwatch") or d.get("marketWatch") or []
 
 
-def fetch_watch_old():
-    """فهرست نمادها از دیده‌بان نسخهٔ قدیمی TSETMC (منبع جایگزین)."""
+def fetch_watch_old(with_prices=False):
+    """دیده‌بان نسخهٔ قدیمی TSETMC (منبع جایگزین). با with_prices=True قیمت/حجم/ارزش/دامنه هم برمی‌گردد."""
     last = None
     for url in OLD_WATCH_URLS:
         try:
@@ -436,9 +450,21 @@ def fetch_watch_old():
                 code = (d.get("ins_code") or "").strip()
                 if not code or not sym:
                     continue
-                out.append({"insCode": code, "lVal18AFC": sym,
-                            "lVal30": (d.get("l30") or sym).strip(),
-                            "insID": (d.get("isin") or "").strip()})
+                if not with_prices:
+                    out.append({"insCode": code, "lVal18AFC": sym,
+                                "lVal30": (d.get("l30") or sym).strip(),
+                                "insID": (d.get("isin") or "").strip()})
+                    continue
+                # ستون‌های قدیمی: pmin/pmax کف و سقف معامله‌شده، tmin/tmax دامنهٔ مجاز
+                out.append({
+                    "insCode": code, "lva": sym, "lvc": (d.get("l30") or sym).strip(),
+                    "insID": (d.get("isin") or "").strip(),
+                    "pdv": d.get("pl"), "pcl": d.get("pc"), "py": d.get("py"), "pf": d.get("pf"),
+                    "pmn": d.get("pmin"), "pmx": d.get("pmax"),
+                    "pMin": d.get("tmin"), "pMax": d.get("tmax"),
+                    "qtj": d.get("tvol"), "qtc": d.get("tval"), "ztt": d.get("tno"),
+                    "hEven": d.get("heven"), "dEven": 0,
+                })
             if len(out) >= 30:
                 return out
         except Exception as e:
@@ -1277,6 +1303,7 @@ def process_snapshot(rows, ct_map, blocks=None):
             "sn_v": r.get("sn_v", 0.0),
             "yest": r.get("yest", 0),
             "ratio_i": r["ratio_i"], "ct": r["ct"], "pmin": r["pmin"], "pmax": r["pmax"],
+            "high": r.get("high", 0.0), "low": r.get("low", 0.0), "trades": r.get("trades", 0.0),
             "queue": q, "qvol": qv, "qprice": r["qprice"],
             "bid_p": r["bid_p"], "bid_q": r["bid_q"], "ask_p": r["ask_p"], "ask_q": r["ask_q"],
         }
@@ -1438,9 +1465,19 @@ def monitor_loop():
                 with LOCK:
                     STATE["status"] = f"دیده‌بان رسید ولی حقیقی/حقوقی خطا داد ({type(e).__name__})"
             rows = parse_watch(items, ct)
+            src = "CDN"
+            if len(rows) < 30:
+                # منبع جایگزین: دیده‌بان نسخهٔ قدیمی TSETMC
+                try:
+                    alt = parse_watch(fetch_watch_old(with_prices=True), ct)
+                    if len(alt) > len(rows):
+                        rows = alt
+                        src = "قدیمی"
+                except Exception:
+                    pass
             process_snapshot(rows, ct)
             with LOCK:
-                STATE["status"] = "داده زنده TSETMC" if rows else "دیده‌بان خالی بود"
+                STATE["status"] = (f"داده زنده TSETMC ({src})" if rows else "دیده‌بان خالی بود")
                 STATE["phase"] = "live"
             # پیش‌بارگذاری تاریخچه در روز جدید یا اگر انجام نشده
             maybe_start_prefetch(auto=True)
@@ -1563,8 +1600,8 @@ def merged_series():
         val = num(d.get("val"))
         close = num(d.get("close")) or num(d.get("price"))
         yest = num(d.get("yest"))
-        hi = num(d.get("pmax"))
-        lo = num(d.get("pmin"))
+        hi = num(d.get("high")) or num(d.get("pmax"))
+        lo = num(d.get("low")) or num(d.get("pmin"))
         live_today = False
         if close > 0 and vol > 0:
             if rows and int(num(rows[-1][0])) == de:
@@ -2194,6 +2231,25 @@ def _indicators_compute():
             "hist_count": len(hist), "prep": prep_public()}
 
 
+def fetch_closing_info(code):
+    """خلاصهٔ رسمی و به‌روز امروز یک نماد از TSETMC (حجم/ارزش/قیمت/کف و سقف معامله)."""
+    try:
+        j = get_json(f"{CDN}/ClosingPrice/GetClosingPriceInfo/{code}", timeout=8, retries=0)
+        it = j.get("closingPriceInfo") or {}
+        if not isinstance(it, dict):
+            return None
+        return {
+            "de": int(_nz(it, "dEven")),
+            "last": _nz(it, "pDrCotVal", "pdv"), "close": _nz(it, "pClosing", "pcl"),
+            "yest": _nz(it, "priceYesterday", "py"),
+            "high": _nz(it, "priceMax", "pmx"), "low": _nz(it, "priceMin", "pmn"),
+            "vol": _nz(it, "qTotTran5J", "qtj"), "val": _nz(it, "qTotCap", "qtc"),
+            "trades": _nz(it, "zTotTran", "ztt"),
+        }
+    except Exception:
+        return None
+
+
 def symbol_detail(code):
     hist, cth, names = merged_series()
     adjs = load_adj_all()
@@ -2207,7 +2263,27 @@ def symbol_detail(code):
     ev = adjs.get(code)
     bars = adj_bars(rows, ev)
     closes = [b[1] for b in bars]
-    price = num(d.get("price")) or (closes[-1] if closes else 0)
+    q = None if DEMO else fetch_closing_info(code)
+    live_vol = num(d.get("vol"))
+    live_val = num(d.get("val"))
+    live_price = num(d.get("price"))
+    live_yest = num(d.get("yest"))
+    live_high = num(d.get("high"))
+    live_low = num(d.get("low"))
+    live_trades = num(d.get("trades"))
+    live_has = bool(d)
+    if q and num(q.get("vol")) > live_vol:
+        # قیمت/حجم رسمی امروز از GetClosingPriceInfo (دقیق‌تر و به‌روزتر از دیده‌بان)
+        live_vol = num(q.get("vol"))
+        live_val = num(q.get("val")) or live_val
+        live_price = num(q.get("last")) or num(q.get("close")) or live_price
+        live_yest = num(q.get("yest")) or live_yest
+        live_high = num(q.get("high")) or live_high
+        live_low = num(q.get("low")) or live_low
+        live_trades = num(q.get("trades")) or live_trades
+        live_has = True
+    price = live_price or (closes[-1] if closes else 0)
+    live_d = round((live_price / live_yest - 1) * 100, 2) if (live_price > 0 and live_yest > 0) else d.get("d")
     ind_d = ind_record(bars, price) if len(closes) >= 20 else None
     wb = weekly_bars(rows, ev)
     ind_w = ind_record(wb, price) if len(wb) >= 20 else None
@@ -2226,9 +2302,13 @@ def symbol_detail(code):
                           "val_hamt": round(num(r[3]) / HAMT, 2),
                           "net_hamt": round(ct_by_day.get(int(r[0]), 0) / HAMT, 2) if int(r[0]) in ct_by_day else None})
     last_rows.reverse()
-    return {"code": code, "sym": sym, "name": name, "price": price, "has_live": bool(d),
-            "d": d.get("d"), "vol_m": round(num(d.get("vol")) / 1e6, 2) if d else None,
-            "val_hamt": round(num(d.get("val")) / HAMT, 2) if d else None,
+    limit_min = num(d.get("pmin"))
+    limit_max = num(d.get("pmax"))
+    return {"code": code, "sym": sym, "name": name, "price": price, "has_live": live_has,
+            "d": live_d, "yest": live_yest, "high": live_high, "low": live_low,
+            "limit_min": limit_min, "limit_max": limit_max, "trades": live_trades,
+            "vol_m": round(live_vol / 1e6, 2) if live_has and live_vol > 0 else None,
+            "val_hamt": round(live_val / HAMT, 2) if live_has and live_val > 0 else None,
             "net_today_hamt": net_today, "ratio_i": d.get("ratio_i"),
             "queue": d.get("queue"), "qvol_m": round(num(d.get("qvol")) / 1e6, 2) if d and d.get("qvol") else None,
             "ind_daily": ind_d, "ind_weekly": ind_w,
@@ -2286,6 +2366,7 @@ def run_diag():
     test_code = next(iter(UNIVERSE), "46348559193224090")
     tests = [
         ("دیده‌بان بازار (GetMarketWatch + صف)", lambda: (lambda items: (len(items), f"{len(parse_watch(items))} سهم"))(fetch_watch())),
+        ("قیمت امروز نماد (GetClosingPriceInfo)", lambda: (lambda q: (1 if q else 0, f"حجم {int(num((q or {}).get('vol'))):,}"))(fetch_closing_info(test_code))),
         ("حقیقی/حقوقی همه (GetClientTypeAll)", lambda: (lambda d: (len(d), "ok"))(fetch_ct_all())),
         ("تاریخچه روزانه (GetClosingPriceDailyList)", lambda: (lambda j: (len(j.get('closingPriceDaily') or []), "ok"))(get_json(f"{CDN}/ClosingPrice/GetClosingPriceDailyList/{test_code}/5", timeout=15, retries=0))),
         ("تاریخچه حقیقی/حقوقی (GetClientTypeHistory)", lambda: (lambda j: (len(j.get('clientType') or []), "ok"))(get_json(f"{CDN}/ClientType/GetClientTypeHistory/{test_code}", timeout=15, retries=0))),

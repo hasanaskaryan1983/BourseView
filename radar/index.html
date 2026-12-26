@@ -509,6 +509,8 @@ function renderSymbol(s) {
   let h = "<h2 style='margin:4px 0 0;font-size:17px'>" + esc(s.sym) + " <span class='muted' style='font-weight:400'>" + esc(s.name) + "</span></h2>";
   h += "<div style='display:flex;gap:8px;align-items:baseline;margin-top:5px;flex-wrap:wrap'><b style='font-size:20px'>" + faPrice(s.price) + "</b><span class='" + clsPct(s.d) + "'>" + faPct(s.d) + "</span><span class='muted'>ریال</span></div>";
   h += "<div class='kv'>";
+  h += "<div><span>دامنه نوسان امروز</span>" + (s.limit_min && s.limit_max ? faPrice(s.limit_min) + " تا " + faPrice(s.limit_max) : "—") + "</div>";
+  h += "<div><span>کف–سقف امروز</span>" + (s.low && s.high ? faPrice(s.low) + " تا " + faPrice(s.high) : "—") + "</div>";
   h += "<div><span>حجم امروز</span>" + (s.vol_m === null ? "—" : faNum(s.vol_m, 1) + " م سهم") + "</div>";
   h += "<div><span>ارزش امروز</span>" + (s.val_hamt === null ? "—" : faNum(s.val_hamt, 2) + " همت") + "</div>";
   h += "<div><span>خالص پول حقیقی امروز</span>" + (s.net_today_hamt === null || s.net_today_hamt === undefined ? "—" : "<span class='" + (s.net_today_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(s.net_today_hamt, 2) + " همت</span>") + "</div>";
