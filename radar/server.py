@@ -44,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "15"
+APP_VER = "16"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -3355,12 +3355,15 @@ def peek_symbol(q):
     avgs = get_avg30()
     hist, _ = load_hist_all()
     out = []
-    for code, d in rows.items():
-        if not isinstance(d, dict):
-            continue
-        nq = norm_sym(q)
-        if q and nq not in norm_sym(d.get("sym", "")) and nq not in norm_sym(d.get("name", "")) and q != code:
-            continue
+    nq = norm_sym(q)
+    cand = [(code, d) for code, d in rows.items() if isinstance(d, dict)]
+    if q:
+        exact = [(c, d) for c, d in cand if nq == norm_sym(d.get("sym", "")) or q == c]
+        if not exact:
+            exact = [(c, d) for c, d in cand
+                     if nq in norm_sym(d.get("sym", "")) or nq in norm_sym(d.get("name", ""))]
+        cand = exact
+    for code, d in cand:
         avg = avgs.get(code)
         vol = num(d.get("vol"))
         hrows = hist.get(code) or []
@@ -3403,14 +3406,33 @@ def run_diag():
         got = [s for s in names if norm_sym(s) in syms]
         return (len(stocks), f"{len(stocks)} سهم (کل ردیف‌ها {len(items)})؛ از نمونه‌ها: {'، '.join(got) if got else 'هیچ‌کدام'}")
 
+    def raw_diag():
+        d = get_json(CDN + WATCH_Q_ALL, timeout=15, retries=0)
+        raw = d.get("marketwatch") or d.get("marketWatch") or []
+        raw = [it for it in raw if isinstance(it, dict)]
+        nstock = sum(1 for it in raw if is_stock(_norm_cdn_item(it)))
+        parts = []
+        for q in ("سامان", "وطوبی", "امین", "زشک"):
+            nq = norm_sym(q)
+            hits = [it for it in raw if nq in norm_sym(it.get("lva") or it.get("lVal18AFC") or "") or nq in norm_sym(it.get("lvc") or it.get("lVal30") or "")]
+            if not hits:
+                parts.append(q + ": در ردیف‌های خام نیست")
+                continue
+            for it in hits[:2]:
+                itn = _norm_cdn_item(it)
+                parts.append(f"{q}: sym={itn.get('lva')} name={itn.get('lvc')} yVal={it.get('yVal', it.get('yval'))} paperType={it.get('paperType')} flow={it.get('flow')} isin={itn.get('insID')} stock={is_stock(itn)}")
+        return (nstock, f"{nstock} سهم از {len(raw)} ردیف خام؛ " + " | ".join(parts))
+
     def sample_diag():
         with LOCK:
             rows = dict(STATE.get("day") or {})
         avgs = get_avg30()
         parts = []
-        for nm in ("سامان", "امین", "زشک"):
+        for nm in ("سامان", "امین", "زشک", "وطوبی"):
             want = norm_sym(nm)
-            hit = [(c, d) for c, d in rows.items() if isinstance(d, dict) and want in norm_sym(d.get("sym"))]
+            hit = [(c, d) for c, d in rows.items() if isinstance(d, dict) and norm_sym(d.get("sym")) == want]
+            if not hit:
+                hit = [(c, d) for c, d in rows.items() if isinstance(d, dict) and norm_sym(d.get("sym")).startswith(want)]
             if not hit:
                 parts.append(nm + ": در داده زنده نیست")
                 continue
@@ -3422,7 +3444,8 @@ def run_diag():
     tests = [
         ("تاریخچهٔ ذخیره‌شده و میانگین ۳۰ روزه", avg_diag),
         ("پوشش کل بازار و نمادهای نمونه", coverage_diag),
-        ("سامان/امین/زشک در داده زنده", sample_diag),
+        ("جست‌وجوی خام دیده‌بان (چرا سهم حذف شد)", raw_diag),
+        ("سامان/امین/زشک/وطوبی در داده زنده", sample_diag),
         ("دیده‌بان بازار (GetMarketWatch)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش، {sum(1 for r in rows if r.get('has_book'))} با دفتر سفارش، {sum(1 for r in rows if r.get('queue'))} صف"))(parse_watch(fetch_watch()))),
         ("دفتر سفارش نماد نمونه (BestLimits)", lambda: (lambda bl: (len(bl), f"{len(bl)} سطح"))(fetch_best_limits(test_code))),
         ("دیده‌بان نسخهٔ قدیمی (MarketWatchPlus)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم، {sum(1 for r in rows if r['vol'] > 0 and r['val'] > 0)} با حجم/ارزش"))(parse_watch(fetch_watch_old(with_prices=True)))),
