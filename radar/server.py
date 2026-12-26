@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "14"
+APP_VER = "15"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -395,6 +396,16 @@ def _pick_num(it, *keys):
         if v:
             return v
     return 0.0
+
+
+def norm_sym(s):
+    """یکسان‌سازی نماد برای مقایسه: ی/ك عربی، نیم‌فاصله، فاصله و اعراب را نادیده می‌گیرد."""
+    s = unicodedata.normalize("NFKC", str(s or "")).strip()
+    for a, b in (("ي", "ی"), ("ك", "ک"), ("ة", "ه"), ("أ", "ا"), ("إ", "ا"), ("آ", "ا"),
+                 ("ؤ", "و"), ("ئ", "ی"), ("\u200c", ""), ("\u200f", ""), ("\u200e", ""),
+                 ("\u0640", ""), (" ", ""), ("\t", "")):
+        s = s.replace(a, b)
+    return s
 
 
 def _pick_int(it, *keys):
@@ -3347,7 +3358,8 @@ def peek_symbol(q):
     for code, d in rows.items():
         if not isinstance(d, dict):
             continue
-        if q and q not in (d.get("sym", ""), d.get("name", ""), code):
+        nq = norm_sym(q)
+        if q and nq not in norm_sym(d.get("sym", "")) and nq not in norm_sym(d.get("name", "")) and q != code:
             continue
         avg = avgs.get(code)
         vol = num(d.get("vol"))
@@ -3372,20 +3384,23 @@ def run_diag():
     test_code = next(iter(UNIVERSE), "46348559193224090")
 
     def avg_diag():
-        hist, _ = load_hist_all()
+        hist, names = load_hist_all()
         rows = hist.get(test_code) or []
         avgs = get_avg30()
         last_d = int(num(rows[-1][0])) if rows else 0
         av = avgs.get(test_code)
+        nm = names.get(test_code) or UNIVERSE.get(test_code) or ""
+        if isinstance(nm, (tuple, list)):
+            nm = nm[0] if nm else ""
         return (1 if av else 0,
-                f"{test_code}: آخرین روز تاریخچه {last_d}، {len(rows)} روز، میانگین ۳۰ روزه {((av or 0) / 1e6):.2f} م")
+                f"{test_code} ({nm}): آخرین روز تاریخچه {last_d}، {len(rows)} روز، میانگین ۳۰ روزه {((av or 0) / 1e6):.2f} م")
 
     def coverage_diag():
         items = fetch_watch()
         stocks = [it for it in items if is_stock(it)]
-        syms = {str(it.get("lva") or "").strip() for it in stocks}
+        syms = {norm_sym(it.get("lva")) for it in stocks}
         names = ("سامان", "امین", "زشک")
-        got = [s for s in names if s in syms]
+        got = [s for s in names if norm_sym(s) in syms]
         return (len(stocks), f"{len(stocks)} سهم (کل ردیف‌ها {len(items)})؛ از نمونه‌ها: {'، '.join(got) if got else 'هیچ‌کدام'}")
 
     def sample_diag():
@@ -3394,13 +3409,14 @@ def run_diag():
         avgs = get_avg30()
         parts = []
         for nm in ("سامان", "امین", "زشک"):
-            hit = [(c, d) for c, d in rows.items() if isinstance(d, dict) and d.get("sym") == nm]
+            want = norm_sym(nm)
+            hit = [(c, d) for c, d in rows.items() if isinstance(d, dict) and want in norm_sym(d.get("sym"))]
             if not hit:
                 parts.append(nm + ": در داده زنده نیست")
                 continue
             c, d = hit[0]
             av = avgs.get(c)
-            parts.append(f"{nm}: حجم {num(d.get('vol')) / 1e6:.1f} م، میانگین {((av or 0) / 1e6):.1f} م، حقیقی/حقوقی {'دارد' if d.get('ct') else 'ندارد'}، خالص {num(d.get('net_i_hamt')):.2f} همت، قیمت {num(d.get('price')):,.0f}")
+            parts.append(f"{nm} [{d.get('sym')}]: حجم {num(d.get('vol')) / 1e6:.1f} م، میانگین {((av or 0) / 1e6):.1f} م، نسبت {((num(d.get('vol')) / av) if av else 0):.1f}، حقیقی/حقوقی {'دارد' if d.get('ct') else 'ندارد'}، خالص {num(d.get('net_i_hamt')):.2f} همت، قیمت {num(d.get('price')):,.0f}")
         return (len(rows), " | ".join(parts)) if rows else (0, "داده زنده هنوز نرسیده")
 
     tests = [
