@@ -44,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "20"
+APP_VER = "21"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -65,9 +65,9 @@ WATCH_Q_ALL = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTrade
 WATCH_Q_STOCK = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
                  "&withBestLimits=true&hEven=0&RefID=0&paperTypes%5B0%5D=1")
 # فهرست کامل و سبک (بدون بهترین خرید/فروش) برای دریافت نام همهٔ نمادها
+# فهرست کامل سهام برای تاریخچه — همان فیلتر سهم دیده‌بان زنده (شامل نمادهای بسته/متوقف)
 WATCH_Q_LIST = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
-                "&withBestLimits=false&hEven=0&RefID=0" +
-                "".join(f"&paperTypes%5B{i}%5D={i + 1}" for i in range(9)))
+                "&withBestLimits=false&hEven=0&RefID=0&paperTypes%5B0%5D=1")
 OLD_WATCH_URLS = [
     "https://old.tsetmc.com/tsev2/data/MarketWatchPlus.aspx?h=0",
     "http://old.tsetmc.com/tsev2/data/MarketWatchPlus.aspx?h=0",
@@ -143,7 +143,8 @@ COOL = {}           # (code, kind) -> ts
 VOL_ALERTED = set() # (day_even, code)
 FLOW_ALERTED_DAY = set()
 UNIVERSE = {}       # code -> (sym, name)
-PREP_VER = "v5"      # نسخهٔ تازهٔ تاریخچه؛ با تغییر این مقدار تاریخچه یک بار دوباره از TSETMC خوانده می‌شود
+PREP_VER = "v6"      # نسخهٔ کش آماده‌سازی تاریخچه؛ با فهرست تازهٔ سهم‌ها دوباره اجرا می‌شود (فقط نمادهای تازه گرفته می‌شوند)
+HIST_VER = "v5"      # نسخهٔ خود تاریخچه؛ تغییرش همهٔ تاریخچه‌ها را از TSETMC دوباره می‌خواند
 STOCK_ISIN_PREFIXES = ("IRO1", "IRO3", "IRO5", "IRO7")  # بورس، فرابورس، نوآفرین، بازار پایه
 PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0, "ok_adj": 0,
         "day": "", "msg": "", "started": None, "finished": None}
@@ -658,8 +659,12 @@ def parse_watch(items, ct_map=None, de=None):
                 close = last
             if last <= 0:
                 last = close
-            if last <= 0 or close <= 0:
-                continue
+            # سهم بسته (مجمع/توقف ناظر) امروز قیمت ندارد؛ در فهرست و شمارش سهم‌ها می‌ماند
+            # ولی وارد صف، پول حقیقی، حجم و هشدار نمی‌شود (عدد ساختگی ساخته نمی‌شود).
+            closed = last <= 0 or close <= 0
+            if closed:
+                last = 0.0
+                close = 0.0
             yest = num(it.get("py"))
             # سقف/کف مجاز روز (دامنه نوسان) فقط از pMax/pMin؛ کف/سقف معامله‌شده از pmn/pmx
             pmax = num(it.get("pMax"))
@@ -688,8 +693,9 @@ def parse_watch(items, ct_map=None, de=None):
                 "code": code, "sym": sym, "name": str(it.get("lvc") or sym).strip(),
                 "last": last, "close": close, "yest": yest, "pmax": pmax, "pmin": pmin,
                 "high": high, "low": low, "trades": trades,
-                "d": round((last / yest - 1) * 100, 2) if yest > 0 else None,
-                "dc": round((close / yest - 1) * 100, 2) if yest > 0 else None,
+                "d": round((last / yest - 1) * 100, 2) if (yest > 0 and last > 0) else None,
+                "dc": round((close / yest - 1) * 100, 2) if (yest > 0 and close > 0) else None,
+                "closed": closed,
                 "vol": vol, "val": val, "dEven": d_even, "hEven": h_even,
                 "bid_p": bid_p, "bid_q": bid_q, "ask_p": ask_p, "ask_q": ask_q,
                 "has_book": has_book,
@@ -1401,20 +1407,8 @@ def prefetch_worker(force=False):
     started = time.time()
     try:
         today = day_str()
-        hv = today + "|" + PREP_VER
+        hv = today + "|" + HIST_VER
         prev = kv_get("prep", {}) or {}
-        if not force and prev.get("day") == today and prev.get("ver") == PREP_VER:
-            pc = prev.get("complete")
-            if pc is None:
-                pc = prev.get("status") == "done"
-            if prev.get("status") == "done" and pc:
-                with LOCK:
-                    PREP.update(prev)
-                return
-        with LOCK:
-            PREP.update({"status": "running", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0, "ok_adj": 0,
-                         "complete": False, "day": today, "ver": PREP_VER, "msg": "دریافت فهرست نمادها...",
-                         "started": started, "finished": None})
         fetch_err = ""
         items = []
         try:
@@ -1438,9 +1432,20 @@ def prefetch_worker(force=False):
                              "finished": time.time()})
             kv_set("prep", dict(PREP))
             return
+        # اگر فهرست سهم‌ها عوض شده (نماد تازه/بازگشایی) تاریخچهٔ نمادهای تازه هم گرفته شود
+        usig = hashlib.sha1("|".join(sorted(c for c, _, _ in univ)).encode()).hexdigest()[:12]
+        if not force and prev.get("day") == today and prev.get("ver") == PREP_VER and prev.get("usig") == usig:
+            pc = prev.get("complete")
+            if pc is None:
+                pc = prev.get("status") == "done"
+            if prev.get("status") == "done" and pc:
+                with LOCK:
+                    PREP.update(prev)
+                return
         with LOCK:
-            PREP["total"] = len(univ)
-            PREP["msg"] = f"دریافت تاریخچه ۰ از {len(univ)}"
+            PREP.update({"status": "running", "done": 0, "total": len(univ), "ok_hist": 0, "ok_ct": 0, "ok_adj": 0,
+                         "complete": False, "day": today, "ver": PREP_VER, "usig": usig,
+                         "msg": f"دریافت تاریخچه ۰ از {len(univ)}", "started": started, "finished": None})
             UNIVERSE.clear()
             UNIVERSE.update({c: (s, n) for c, s, n in univ})
         existing = {}
@@ -1533,7 +1538,7 @@ def prefetch_worker(force=False):
             PREP.update({"status": status, "complete": complete, "done": done, "total": total,
                          "ok_hist": ok_h, "ok_ct": ok_c, "ok_adj": ok_a,
                          "err_hist": err_h, "err_ct": err_c, "err_adj": err_a,
-                         "day": today, "ver": PREP_VER, "msg": msg,
+                         "day": today, "ver": PREP_VER, "usig": usig, "msg": msg,
                          "started": started, "finished": time.time()})
         invalidate_analysis(db_changed=True)
         kv_set("prep", dict(PREP))
@@ -1681,6 +1686,9 @@ def process_snapshot(rows, ct_map, blocks=None):
         if r.get("yest", 0) > 0:
             r["d"] = round((r["last"] / r["yest"] - 1) * 100, 2)
             r["dc"] = round((r["close"] / r["yest"] - 1) * 100, 2)
+    for r in rows:
+        if r.get("closed") and num(r.get("last")) > 0:
+            r["closed"] = False  # قبلاً امروز معامله کرده و بعداً بسته شده
     # ادغام ct در ردیف‌ها
     for r in rows:
         prev = old_day.get(r["code"])
@@ -1708,6 +1716,20 @@ def process_snapshot(rows, ct_map, blocks=None):
     for r in rows:
         code, sym, name = r["code"], r["sym"], r["name"]
         UNIVERSE[code] = (sym, name)
+        if r.get("closed"):
+            # سهم بسته امروز: در «سهم رصدشده» و فهرست می‌ماند، ولی صف/پول/حجم/هشدار برایش ساخته نمی‌شود
+            day_snap[code] = {
+                "code": code, "sym": sym, "name": name, "dEven": r["dEven"], "price": 0.0,
+                "close": 0.0, "yest": r["yest"], "d": None, "dc": None, "vol": 0.0, "val": 0.0,
+                "net_i_hamt": 0.0, "net_i_val": 0.0, "net_i_vol": 0.0,
+                "bi_v": 0.0, "si_v": 0.0, "bn_v": 0.0, "sn_v": 0.0,
+                "yest": r.get("yest", 0), "ratio_i": None, "ct": False,
+                "pmin": r["pmin"], "pmax": r["pmax"], "high": 0.0, "low": 0.0, "trades": 0.0,
+                "queue": None, "qvol": 0.0, "qprice": 0.0,
+                "bid_p": r["bid_p"], "bid_q": r["bid_q"], "ask_p": r["ask_p"], "ask_q": r["ask_q"],
+                "closed": True,
+            }
+            continue
         q = r["queue"]
         qv = r["qvol"]
         # نگهداری تاریخچهٔ صف
@@ -1908,7 +1930,8 @@ def process_snapshot(rows, ct_map, blocks=None):
             "smart_rows": smart_rows,
             "volume": vol_rows[:80],
             "day": merged_day,
-            "counts": {"stocks": len(rows), "sell_queue": len(sell_list), "buy_queue": len(buy_list),
+            "counts": {"stocks": len(rows), "closed": sum(1 for r in rows if r.get("closed")),
+                       "sell_queue": len(sell_list), "buy_queue": len(buy_list),
                        "smart_in": sum(1 for s in smart_rows if s["net_hamt"] > 0),
                        "smart_out": sum(1 for s in smart_rows if s["net_hamt"] < 0),
                        "vol_spike": sum(1 for v in vol_rows if v["ratio"] >= cfg_effective()["vol_mult"]),
@@ -3412,9 +3435,11 @@ def scan_list(kind):
         day = list((STATE.get("day") or {}).values())
         st = {k: list(STATE.get(k) or []) for k in ("sell_queues", "buy_queues", "smart_in", "smart_out", "volume")}
     def base(d):
+        cl = bool(d.get("closed")) or num(d.get("price")) <= 0
         return {"code": d.get("code", ""), "sym": d.get("sym", ""), "name": d.get("name", ""),
-                "price": num(d.get("price")), "d": d.get("d"),
-                "vol_m": round(num(d.get("vol")) / 1e6, 1), "val_hamt": round(num(d.get("val")) / HAMT, 2)}
+                "price": num(d.get("price")) or num(d.get("yest")), "d": d.get("d"),
+                "vol_m": round(num(d.get("vol")) / 1e6, 1), "val_hamt": round(num(d.get("val")) / HAMT, 2),
+                "closed": cl}
     if kind in ("sell", "buy"):
         return st["sell_queues" if kind == "sell" else "buy_queues"]
     if kind in ("smart_in", "smart_out", "vol"):
@@ -3425,6 +3450,7 @@ def scan_list(kind):
             return [r for r in st[key] if num(r.get("ratio")) >= vm and num(r.get("val_hamt")) >= vmin]
         return st[key]
     rows = [base(d) for d in day if isinstance(d, dict) and d.get("sym")]
+    rows.sort(key=lambda r: (1 if r.get("closed") else 0, -num(r.get("val_hamt"))))
     if kind == "pos":
         rows = [r for r in rows if r["d"] is not None and num(r["d"]) > 0]
         rows.sort(key=lambda x: -num(x["d"]))

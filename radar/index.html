@@ -227,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-        <span id="verBadge" class="pill">نسخه ۲۰</span>
+        <span id="verBadge" class="pill">نسخه ۲۱</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -402,7 +402,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "20";
+const PAGE_VER = "21";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -639,7 +639,7 @@ function renderCardList(kind, items) {
   } else {
     h += table(["نماد", "قیمت / تغییر", "حجم امروز (م)", "ارزش امروز (همت)"], items.map(r =>
       "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
-      "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td>" + faNum(r.vol_m, 1) + "</td><td>" + faHmt(r.val_hamt) + "</td></tr>"));
+      "<td>" + (r.closed ? "<span class='badge gray'>بسته</span>" + (r.price ? "<small>آخرین قیمت " + faPrice(r.price) + "</small>" : "") : faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small>") + "</td><td>" + faNum(r.vol_m, 1) + "</td><td>" + faHmt(r.val_hamt) + "</td></tr>"));
   }
   h += "<p class='hint'>روی هر ردیف بزنید تا جزئیات نماد باز شود.</p>";
   $("#modalBody").innerHTML = h;
@@ -698,7 +698,7 @@ function renderLive() {
   const negAvg = (c.neg_avg === null || c.neg_avg === undefined) ? "" : "<div class='sub'>میانگین " + faPct(c.neg_avg) + "</div>";
   const card = (k, val, cls, label, sub) => "<div class='stat' data-card='" + k + "' role='button' tabindex='0'><b class='" + cls + "'>" + val + "</b><span>" + label + "</span>" + (sub || "") + "</div>";
   $("#statChips").innerHTML =
-    card("stocks", faNum(c.stocks || 0), "", "سهم رصدشده", "<div class='sub'>برای فهرست بزنید</div>") +
+    card("stocks", faNum(c.stocks || 0), "", "سهم رصدشده", "<div class='sub'>برای فهرست بزنید" + (c.closed ? " · " + faNum(c.closed) + " بسته" : "") + "</div>") +
     card("sell", faNum(c.sell_queue || 0), "neg", "صف فروش", "") +
     card("buy", faNum(c.buy_queue || 0), "pos", "صف خرید", "") +
     card("pos", faNum(c.pos || 0), "pos", "رنج مثبت", posAvg) +
