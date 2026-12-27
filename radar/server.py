@@ -44,10 +44,10 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "24"
+APP_VER = "25"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "big_in", "big_out", "volume",
-             "blocks", "block_status", "source")
+             "blocks", "block_status", "big_done_ts", "source")
 
 CDN = "https://cdn.tsetmc.com/api"
 HDR = {
@@ -135,6 +135,8 @@ STATE = {
     "smart_out": [],
     "big_in": [],
     "big_out": [],
+    "big_done": {},
+    "big_done_ts": None,
     "volume": [],
     "blocks": [],
     "block_status": {"ok": False, "msg": "هنوز بررسی نشده", "ts": None},
@@ -1408,6 +1410,179 @@ def fetch_blocks(timeout=6):
     return False, "منبع معاملات بلوکی در دسترس نیست (" + "، ".join(sorted(set(errors))[:3]) + ")", []
 
 
+# ------------------------------------------------ پول هوشمند: معاملات بزرگ انجام‌شدهٔ امروز
+BIG_DONE_TTL = 120          # کش هر نماد (ثانیه)
+BIG_DONE = {"day": 0, "items": {}, "lock": threading.Lock()}
+
+
+def _trade_side(p, prev_p, prev_side, ref):
+    """جهت تقریبی هر معامله از روی حرکت قیمت نسبت به معاملهٔ قبلی (معاملات TSETMC جهت خرید/فروش ندارند)."""
+    if prev_p and p > prev_p:
+        return "buy"
+    if prev_p and p < prev_p:
+        return "sell"
+    if prev_side:
+        return prev_side
+    return "buy" if (ref <= 0 or p >= ref) else "sell"
+
+
+def fetch_today_trades(code, de=0):
+    """فهرست معاملات آخرین روز معاملاتی یک نماد از TSETMC (Trade/GetTrade؛ در نبودش GetTradeHistory)."""
+    rows = None
+    try:
+        j = get_json(f"{CDN}/Trade/GetTrade/{code}", timeout=6, retries=0)
+        if isinstance(j, dict):
+            rows = j.get("trade")
+    except Exception:
+        rows = None
+    if (not isinstance(rows, list) or not rows) and de and de > 19000000:
+        try:
+            j = get_json(f"{CDN}/Trade/GetTradeHistory/{code}/{de}/false", timeout=6, retries=0)
+            if isinstance(j, dict):
+                rows = j.get("tradeHistory")
+        except Exception:
+            rows = None
+    return rows if isinstance(rows, list) else []
+
+
+def big_done_from_trades(trades, ref_price=0.0):
+    """معاملات انجام‌شده‌ای که ارزش هر رکوردشان دست‌کم ۳ میلیارد تومان است؛ تجمیع بر اساس قیمت."""
+    th = BIG_ORDER_HAMT * HAMT
+    tr = []
+    for t in trades or []:
+        if not isinstance(t, dict):
+            continue
+        if num(t.get("canceled")) > 0:
+            continue
+        q = num(t.get("qTitTran")); p = num(t.get("pTran"))
+        if q <= 0 or p <= 0:
+            continue
+        tr.append((num(t.get("hEven")), num(t.get("nTran")), p, q))
+    tr.sort(key=lambda x: (x[0], x[1]))
+    prev_p = None; prev_side = None
+    buys = {}; sells = {}
+    for _, _, p, q in tr:
+        side = _trade_side(p, prev_p, prev_side, ref_price)
+        prev_p, prev_side = p, side
+        val = p * q
+        if val < th:
+            continue
+        bucket = buys if side == "buy" else sells
+        z = bucket.setdefault(round(p, 2), {"p": p, "n": 0, "q": 0.0, "hamt": 0.0})
+        z["n"] += 1; z["q"] += q; z["hamt"] += val / HAMT
+
+    def pack(d):
+        lv = sorted(d.values(), key=lambda z: -z["hamt"])
+        for z in lv:
+            z["q"] = round(z["q"], 1)
+            z["hamt"] = round(z["hamt"], 4)
+        return lv, sum(z["n"] for z in lv), round(sum(z["hamt"] for z in lv), 4)
+
+    bl, bn, bh = pack(buys)
+    sl, sn, sh = pack(sells)
+    return {"buy_levels": bl, "buy_n": bn, "buy_hamt": bh,
+            "sell_levels": sl, "sell_n": sn, "sell_hamt": sh}
+
+
+def demo_big_done(items):
+    out = {}
+    for idx, it in enumerate(items or []):
+        code = str(it.get("insCode") or "")
+        p = num(it.get("pdv"))
+        if not code or p <= 0:
+            continue
+        if idx in (7, 8, 11):
+            q = int(7.7e10 / p)
+            hamt = round(q * p / HAMT, 4)
+            n = 1 + (idx % 3)
+            out[code] = {"buy_levels": [{"p": p, "n": n, "q": q, "hamt": hamt}], "buy_n": n,
+                         "buy_hamt": hamt, "sell_levels": [], "sell_n": 0, "sell_hamt": 0.0,
+                         "ts": time.time()}
+        elif idx in (9, 10, 12):
+            q = int(8.3e10 / p)
+            hamt = round(q * p / HAMT, 4)
+            n = 1 + (idx % 2)
+            out[code] = {"buy_levels": [], "buy_n": 0, "buy_hamt": 0.0,
+                         "sell_levels": [{"p": p, "n": n, "q": q, "hamt": hamt}], "sell_n": n,
+                         "sell_hamt": hamt, "ts": time.time()}
+    return out
+
+
+def big_done_loop():
+    """معاملات بزرگ انجام‌شدهٔ امروز را در پس‌زمینه برای نمادهای پرگردش می‌گیرد تا رادار زنده کند نشود."""
+    time.sleep(12)
+    while True:
+        try:
+            if DEMO:
+                time.sleep(30)
+                continue
+            with LOCK:
+                day = dict(STATE.get("day") or {})
+            de = 0
+            cand = []
+            thval = BIG_ORDER_HAMT * HAMT
+            for code, d in day.items():
+                if not isinstance(d, dict):
+                    continue
+                dde = int(num(d.get("dEven")) or 0)
+                if dde > de:
+                    de = dde
+                if d.get("closed"):
+                    continue
+                val = num(d.get("val"))
+                if val >= thval:
+                    cand.append((val, code, d))
+            cand.sort(key=lambda x: -x[0])
+            cand = cand[:250]
+            with BIG_DONE["lock"]:
+                if de > 19000000 and BIG_DONE["day"] != de:
+                    BIG_DONE["day"] = de
+                    BIG_DONE["items"] = {}
+            now = time.time()
+            with BIG_DONE["lock"]:
+                items_now = dict(BIG_DONE["items"])
+            todo = []
+            for val, code, d in cand:
+                rec = items_now.get(code)
+                if not rec or now - num(rec.get("ts")) >= BIG_DONE_TTL:
+                    todo.append((code, d, num(rec.get("ts")) if rec else 0.0))
+            todo.sort(key=lambda x: x[2])  # قدیمی‌ترها زودتر
+            todo = todo[:80]
+
+            def one(cd):
+                code, d, _ = cd
+                try:
+                    tr = fetch_today_trades(code, int(num(d.get("dEven")) or 0))
+                    if not tr:
+                        return None
+                    ref = num(d.get("yest")) or num(d.get("price"))
+                    r = big_done_from_trades(tr, ref)
+                    r["ts"] = time.time()
+                    return code, r
+                except Exception:
+                    return None
+
+            if todo:
+                try:
+                    with ThreadPoolExecutor(max_workers=4) as ex:
+                        for res in ex.map(one, todo):
+                            if res:
+                                code, r = res
+                                with BIG_DONE["lock"]:
+                                    BIG_DONE["items"][code] = r
+                except Exception:
+                    pass
+            with BIG_DONE["lock"]:
+                snap = dict(BIG_DONE["items"])
+            with LOCK:
+                STATE["big_done"] = snap
+                if todo:
+                    STATE["big_done_ts"] = now_tehran().strftime("%H:%M:%S")
+            time.sleep(15 if market_hours() else 90)
+        except Exception:
+            time.sleep(30)
+
+
 # ---------------------------------------------------------------- demo data
 DEMO_SYMS = [
     ("خودرو", "ایران خودرو"), ("فولاد", "فولاد مبارکه"), ("فملی", "ملی صنایع مس"),
@@ -1906,6 +2081,7 @@ def process_snapshot(rows, ct_map, blocks=None):
         return
     with LOCK:
         old_day = dict(STATE.get("day") or {})
+        big_done = dict(STATE.get("big_done") or {})
     cur_de = max([int(r.get("dEven") or 0) for r in rows] or [0])
     if cur_de > 19000000:
         load_livehist(cur_de)
@@ -2105,16 +2281,18 @@ def process_snapshot(rows, ct_map, blocks=None):
                 smart_in.append(srec)
             elif net_h < 0:
                 smart_out.append(srec)
-        # پول هوشمند — سفارش‌های بزرگ دفتر (دست‌کم ۳ میلیارد تومان)، جدا از پول حقیقی
-        bb, bs = r.get("big_buy") or [], r.get("big_sell") or []
-        if bb or bs:
+        # پول هوشمند — معاملات انجام‌شدهٔ امروز با ارزش هر رکورد دست‌کم ۳ میلیارد تومان، جدا از پول حقیقی
+        bd = big_done.get(code)
+        if bd and ((bd.get("buy_n") or 0) > 0 or (bd.get("sell_n") or 0) > 0):
             brec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
-                    "buy_n": len(bb), "buy_levels": bb, "buy_hamt": r.get("big_buy_hamt", 0.0),
-                    "sell_n": len(bs), "sell_levels": bs, "sell_hamt": r.get("big_sell_hamt", 0.0),
-                    "net_hamt": round((r.get("big_buy_hamt") or 0.0) - (r.get("big_sell_hamt") or 0.0), 4)}
-            if bb:
+                    "buy_n": bd.get("buy_n", 0), "buy_levels": bd.get("buy_levels") or [],
+                    "buy_hamt": bd.get("buy_hamt", 0.0),
+                    "sell_n": bd.get("sell_n", 0), "sell_levels": bd.get("sell_levels") or [],
+                    "sell_hamt": bd.get("sell_hamt", 0.0),
+                    "net_hamt": round((bd.get("buy_hamt") or 0.0) - (bd.get("sell_hamt") or 0.0), 4)}
+            if brec["buy_n"] > 0:
                 big_buy_rows.append(brec)
-            if bs:
+            if brec["sell_n"] > 0:
                 big_sell_rows.append(brec)
         # جهش حجم — مستقل از دادهٔ حقیقی/حقوقی (فقط به حجم روز و تاریخچه نیاز دارد)
         avg = avgs.get(code)
@@ -2197,6 +2375,7 @@ def process_snapshot(rows, ct_map, blocks=None):
                        "smart_in": sum(1 for s in smart_rows if s["net_hamt"] > 0),
                        "smart_out": sum(1 for s in smart_rows if s["net_hamt"] < 0),
                        "big_in": len(big_buy_rows), "big_out": len(big_sell_rows),
+                       "big_done": len(big_done),
                        "vol_spike": sum(1 for v in vol_rows if v["ratio"] >= cfg_effective()["vol_mult"]),
                        "pos": len(pos_changes), "neg": len(neg_changes),
                        "pos_avg": pos_avg, "neg_avg": neg_avg,
@@ -2348,6 +2527,8 @@ def monitor_loop():
             if DEMO:
                 items, ct = demo_tick()
                 rows = parse_watch(items, ct)
+                with LOCK:
+                    STATE["big_done"] = demo_big_done(items)
                 process_snapshot(rows, ct)
                 with DEMO_LOCK:
                     bl = list(DEMO_STATE["blocks"][-6:])
@@ -3698,7 +3879,23 @@ def scan_list(kind):
     """فهرست کامل نمادها برای کادرهای صفحهٔ زنده (کلیک روی هر کادر)."""
     with LOCK:
         day = list((STATE.get("day") or {}).values())
-        st = {k: list(STATE.get(k) or []) for k in ("sell_queues", "buy_queues", "smart_in", "smart_out", "volume")}
+        st = {k: list(STATE.get(k) or []) for k in ("sell_queues", "buy_queues", "smart_in", "smart_out", "big_in", "big_out", "volume")}
+        blocks_now = list(STATE.get("blocks") or [])
+    if kind == "block":
+        out = []
+        for b in reversed(blocks_now):
+            sym = str(b.get("sym") or "").strip()
+            if not sym or not is_stock_symbol(sym, b.get("name") or sym):
+                continue
+            qty = num(b.get("qty")); pr = num(b.get("price")); vh = num(b.get("val_hamt"))
+            if qty <= 0 or pr <= 0 or vh <= 0:
+                continue
+            out.append({"code": b.get("code", ""), "sym": sym, "name": b.get("name") or sym,
+                        "qty_m": round(qty / 1e6, 2), "price": pr, "val_hamt": vh,
+                        "time": b.get("time") or "—"})
+        return out[:60]
+    if kind in ("big_in", "big_out"):
+        return st[kind]
     def base(d):
         cl = bool(d.get("closed")) or num(d.get("price")) <= 0
         return {"code": d.get("code", ""), "sym": d.get("sym", ""), "name": d.get("name", ""),
@@ -3958,7 +4155,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "نماد پیدا نشد یا تاریخچه‌اش آماده نیست"}, 404)
             elif path.startswith("/api/scan/"):
                 kind = path.rsplit("/", 1)[-1]
-                if kind not in ("stocks", "pos", "neg", "sell", "buy", "smart_in", "smart_out", "vol"):
+                if kind not in ("stocks", "pos", "neg", "sell", "buy", "smart_in", "smart_out", "big_in", "big_out", "block", "vol"):
                     self._json({"error": "not found"}, 404)
                 else:
                     self._json({"kind": kind, "items": scan_list(kind)})
@@ -4030,6 +4227,7 @@ def main():
         maybe_start_prefetch(force=False)
     threading.Thread(target=monitor_loop, daemon=True).start()
     threading.Thread(target=block_loop, daemon=True).start()
+    threading.Thread(target=big_done_loop, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"Bourse Radar on http://{args.host}:{args.port}" + ("  [DEMO]" if DEMO else ""), flush=True)

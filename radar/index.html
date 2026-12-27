@@ -227,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-        <span id="verBadge" class="pill">نسخه ۲۴</span>
+        <span id="verBadge" class="pill">نسخه ۲۵</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -240,12 +240,12 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <section id="tab-live" class="tab active">
     <div class="stats" id="statChips"></div>
     <div class="card">
-      <div class="ch"><h2>پول هوشمند (سفارش‌های بالای ۳ میلیارد تومان)</h2>
+      <div class="ch"><h2>پول هوشمند (معاملات انجام‌شدهٔ بالای ۳ میلیارد تومان)</h2>
         <div class="chips" id="bigToggle" style="margin:0">
           <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button>
         </div>
       </div>
-      <p class="hint">سفارش‌های موجود در دفتر سفارش که ارزش هر ردیف قیمتی‌شان دست‌کم ۳ میلیارد تومان است. «تعداد» یعنی چند قیمت مختلف سفارش بزرگ دارند؛ TSETMC سفارش‌ها را در هر قیمت تجمیع می‌کند و تعداد تک‌تک سفارش‌ها را عمومی نمی‌دهد. این بخش جداست از ورود/خروج پول حقیقی و فقط سفارش‌های بزرگ دفتر را نشان می‌دهد؛ سفارش ممکن است انجام شود یا لغو شود.</p>
+      <p class="hint">از فهرست معاملات امروز TSETMC؛ فقط معاملاتی که ارزش هر رکوردشان دست‌کم ۳ میلیارد تومان است. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها همان قیمت‌های انجام معامله است (TSETMC معاملات هم‌قیمت را تجمیع می‌کند). TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. این بخش جداست از ورود/خروج پول حقیقی.</p>
       <div id="bigBody"></div>
     </div>
     <div class="card">
@@ -411,7 +411,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "24";
+const PAGE_VER = "25";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -613,7 +613,16 @@ function renderSymbol(s) {
 }
 
 /* ---------- card lists (click on live stat cards) ---------- */
-const CARD_TITLES = {stocks:"همهٔ سهم‌های رصدشده", pos:"رنج مثبت — سهم‌های مثبت", neg:"رنج منفی — سهم‌های منفی", sell:"صف فروش", buy:"صف خرید", smart_in:"ورود پول حقیقی", smart_out:"خروج پول حقیقی", vol:"جهش حجم"};
+function bigTable(items, mode) {
+  const lvTxt = (r) => {
+    const lv = (mode === "in" ? r.buy_levels : r.sell_levels) || [];
+    return lv.map(l => "<span style='white-space:nowrap'>" + faPrice(l.p) + " <small>" + faNum(l.n || 1) + "× · " + faNum((l.q || 0) / 1e6, 2) + " م</small></span>").join("، ");
+  };
+  return table(["نماد", "قیمت / تغییر", "تعداد معاملهٔ بزرگ", "قیمت معاملات (تعداد × حجم م سهم)", "ارزش کل (میلیارد تومان)"],
+    items.map(r => "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
+      "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b>" + faNum(mode === "in" ? r.buy_n : r.sell_n) + "</b></td><td>" + lvTxt(r) + "</td><td class='" + (mode === "in" ? "pos" : "neg") + "'><b>" + faNum((mode === "in" ? r.buy_hamt : r.sell_hamt) * 1000, 1) + "</b></td></tr>"));
+}
+const CARD_TITLES = {stocks:"همهٔ سهم‌های رصدشده", pos:"رنج مثبت — سهم‌های مثبت", neg:"رنج منفی — سهم‌های منفی", sell:"صف فروش", buy:"صف خرید", smart_in:"ورود پول حقیقی", smart_out:"خروج پول حقیقی", big_in:"ورود پول هوشمند — معاملات بزرگ انجام‌شدهٔ امروز", big_out:"خروج پول هوشمند — معاملات بزرگ انجام‌شدهٔ امروز", block:"معاملات بلوکی سهام", vol:"جهش حجم"};
 async function openCardList(kind) {
   const m = $("#modal");
   $("#modalBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال دریافت فهرست…</div>";
@@ -642,6 +651,12 @@ function renderCardList(kind, items) {
     h += table(["نماد", "قیمت / تغییر", "خالص امروز (همت)", "تغییر پنجره", "سهم خرید"], items.map(r =>
       "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
       "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b class='" + (r.net_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(r.net_hamt, 2) + "</b></td><td class='" + clsPct(r.delta_hamt) + "'>" + (r.delta_hamt === null || r.delta_hamt === undefined ? "—" : faNum(r.delta_hamt, 2)) + "</td><td>" + (r.ratio === null || r.ratio === undefined ? "—" : faNum(r.ratio * 100, 1) + "٪") + "</td></tr>"));
+  } else if (kind === "big_in" || kind === "big_out") {
+    h += bigTable(items, kind === "big_in" ? "in" : "out");
+  } else if (kind === "block") {
+    h += table(["نماد", "حجم (م سهم)", "قیمت", "ارزش (همت)", "زمان"], items.map(r =>
+      "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
+      "<td>" + faNum(r.qty_m, 2) + "</td><td>" + faPrice(r.price) + "</td><td class='gd'>" + faNum(r.val_hamt, 2) + "</td><td>" + esc(r.time || "—") + "</td></tr>"));
   } else if (kind === "vol") {
     h += table(["نماد", "قیمت / تغییر", "امروز / میانگین (م)", "نسبت"], items.map(r =>
       "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
@@ -707,6 +722,7 @@ function renderLive() {
   const posAvg = (c.pos_avg === null || c.pos_avg === undefined) ? "" : "<div class='sub'>میانگین " + faPct(c.pos_avg) + "</div>";
   const negAvg = (c.neg_avg === null || c.neg_avg === undefined) ? "" : "<div class='sub'>میانگین " + faPct(c.neg_avg) + "</div>";
   const card = (k, val, cls, label, sub) => "<div class='stat' data-card='" + k + "' role='button' tabindex='0'><b class='" + cls + "'>" + val + "</b><span>" + label + "</span>" + (sub || "") + "</div>";
+  const blkValid = (live.blocks || []).filter(b => Number(b.qty) > 0 && Number(b.price) > 0 && Number(b.val_hamt) > 0);
   $("#statChips").innerHTML =
     card("stocks", faNum(c.stocks || 0), "", "سهم رصدشده", "<div class='sub'>برای فهرست بزنید" + (c.closed ? " · " + faNum(c.closed) + " بسته" : "") + "</div>") +
     card("sell", faNum(c.sell_queue || 0), "neg", "صف فروش", "") +
@@ -715,7 +731,10 @@ function renderLive() {
     card("neg", faNum(c.neg || 0), "neg", "رنج منفی", negAvg) +
     card("smart_in", faNum(c.smart_in || 0), "pos", "ورود پول حقیقی", "") +
     card("smart_out", faNum(c.smart_out || 0), "neg", "خروج پول حقیقی", "") +
-    card("vol", faNum(c.vol_spike || 0), "or", "جهش حجم", "");
+    card("big_in", faNum(c.big_in || 0), "pos", "ورود پول هوشمند", "<div class='sub'>خرید بالای ۳ میلیارد</div>") +
+    card("big_out", faNum(c.big_out || 0), "neg", "خروج پول هوشمند", "<div class='sub'>فروش بالای ۳ میلیارد</div>") +
+    card("vol", faNum(c.vol_spike || 0), "or", "جهش حجم", "") +
+    card("block", faNum(blkValid.length), "gd", "معاملات بلوکی", "<div class='sub'>فقط سهام</div>");
 
   // sell queues
   const sq = live.sell_queues || [];
@@ -746,20 +765,15 @@ function renderLive() {
       sm.slice(0, 25).map(r => "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
         "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b class='" + (r.net_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(r.net_hamt, 2) + "</b><small class='" + clsPct(r.delta_hamt) + "'>" + (r.delta_hamt === null || r.delta_hamt === undefined ? "—" : faNum(r.delta_hamt, 2)) + "</small></td><td>" + (r.ratio === null || r.ratio === undefined ? "—" : faNum(r.ratio * 100, 1) + "٪") + "</td></tr>"));
   }
-  // پول هوشمند — سفارش‌های بزرگ دفتر (دست‌کم ۳ میلیارد تومان)
+  // پول هوشمند — معاملات انجام‌شدهٔ امروز با ارزش رکورد دست‌کم ۳ میلیارد تومان
   const bg = bigMode === "in" ? (live.big_in || []) : (live.big_out || []);
-  if (!(live.counts || {}).book) {
-    $("#bigBody").innerHTML = emptyBox("دفتر سفارش (بهترین خرید/فروش) هنوز نرسیده؛ بخش پول هوشمند بدون آن کار نمی‌کند.");
-  } else if (!bg.length) {
-    $("#bigBody").innerHTML = emptyBox(bigMode === "in" ? "فعلاً سفارش خرید بالای ۳ میلیارد تومانی در دفتر نیست." : "فعلاً سفارش فروش بالای ۳ میلیارد تومانی در دفتر نیست.");
+  if (!bg.length) {
+    const done = (live.counts || {}).big_done;
+    $("#bigBody").innerHTML = emptyBox(done
+      ? (bigMode === "in" ? "امروز (تا این لحظه) معاملهٔ خرید بالای ۳ میلیارد تومانی انجام نشده." : "امروز (تا این لحظه) معاملهٔ فروش بالای ۳ میلیارد تومانی انجام نشده.")
+      : "فهرست معاملات امروز TSETMC هنوز نرسیده یا در دسترس نیست؛ تا رسیدن آن عددی ساخته نمی‌شود.");
   } else {
-    const lvTxt = (r) => {
-      const lv = (bigMode === "in" ? r.buy_levels : r.sell_levels) || [];
-      return lv.map(l => "<span style='white-space:nowrap'>" + faPrice(l.p) + " <small>" + faNum((l.q || 0) / 1e6, 2) + " م</small></span>").join("، ");
-    };
-    $("#bigBody").innerHTML = table(["نماد", "قیمت / تغییر", "تعداد سفارش بزرگ", "قیمت سفارش‌ها (حجم م سهم)", "ارزش کل (میلیارد تومان)"],
-      bg.slice(0, 25).map(r => "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
-        "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td class=''><b>" + faNum(bigMode === "in" ? r.buy_n : r.sell_n) + "</b></td><td>" + lvTxt(r) + "</td><td class='" + (bigMode === "in" ? "pos" : "neg") + "'><b>" + faNum((bigMode === "in" ? r.buy_hamt : r.sell_hamt) * 1000, 1) + "</b></td></tr>"));
+    $("#bigBody").innerHTML = bigTable(bg.slice(0, 25), bigMode);
   }
   // volume
   const mult = (live.cfg || {}).vol_mult || 2;
