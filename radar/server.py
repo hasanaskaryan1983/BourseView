@@ -44,9 +44,9 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "22"
+APP_VER = "23"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
-             "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
+             "sell_queues", "buy_queues", "smart_in", "smart_out", "big_in", "big_out", "volume",
              "blocks", "block_status", "source")
 
 CDN = "https://cdn.tsetmc.com/api"
@@ -58,6 +58,7 @@ HDR = {
     "Origin": "https://main.tsetmc.com",
 }
 HAMT = 1e13          # ۱ همت = هزار میلیارد تومان = ۱۰^۱۳ ریال
+BIG_ORDER_HAMT = 0.003   # پول هوشمند: سفارش دست‌کم ۳ میلیارد تومان (۳×۱۰^۱۰ ریال = ۰٫۰۰۳ همت)
 WATCH_Q_ALL = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
                "&withBestLimits=true&hEven=0&RefID=0" +
                "".join(f"&paperTypes%5B{i}%5D={i + 1}" for i in range(9)))
@@ -132,6 +133,8 @@ STATE = {
     "buy_queues": [],
     "smart_in": [],
     "smart_out": [],
+    "big_in": [],
+    "big_out": [],
     "volume": [],
     "blocks": [],
     "block_status": {"ok": False, "msg": "هنوز بررسی نشده", "ts": None},
@@ -567,6 +570,33 @@ def _book_from_lv(x):
     return bp, bq, ap, aq
 
 
+def big_levels_from_bl(bl):
+    """سفارش‌های بزرگ دفتر سفارش (پول هوشمند): همهٔ ردیف‌های موجود در blDs/BestLimits
+    که ارزش هر ردیف (قیمت × حجم) دست‌کم ۳ میلیارد تومان است.
+    خروجی: (سفارش‌های خرید، سفارش‌های فروش) — هر کدام [{"p": قیمت, "q": حجم, "hamt": ارزش همت}]،
+    مرتب از سنگین‌ترین. TSETMC حجم هر قیمت را تجمیعی می‌دهد؛ پس «تعداد» یعنی تعداد قیمت‌هایی
+    که سفارش بزرگ دارند، نه تعداد تک‌تک کدهای معاملاتی."""
+    buys, sells, seen = [], [], set()
+    for x in (bl or []):
+        if not isinstance(x, dict):
+            continue
+        bp, bq, ap, aq = _book_from_lv(x)
+        for side, p, q in (("b", bp, bq), ("s", ap, aq)):
+            if p <= 0 or q <= 0:
+                continue
+            hamt = p * q / HAMT
+            if hamt + 1e-12 < BIG_ORDER_HAMT:
+                continue
+            key = (side, round(p, 2), round(q, 2))
+            if key in seen:
+                continue
+            seen.add(key)
+            (buys if side == "b" else sells).append({"p": p, "q": q, "hamt": round(hamt, 4)})
+    buys.sort(key=lambda z: -z["hamt"])
+    sells.sort(key=lambda z: -z["hamt"])
+    return buys, sells
+
+
 def detect_queue(r):
     """صف واقعی: قیمت آخر روی کف/سقف مجاز، سفارش واقعی روی همان قیمت و نبودن سفارش قابل‌معاملهٔ طرف مقابل."""
     last = num(r.get("last")); yest = num(r.get("yest"))
@@ -628,11 +658,15 @@ def fill_missing_books(rows, limit=30):
 
     def one(r):
         try:
-            lv = _pick_book_lv1(fetch_best_limits(r["code"]))
+            bls = fetch_best_limits(r["code"])
+            lv = _pick_book_lv1(bls)
             bp, bq, ap, aq = _book_from_lv(lv)
             if lv and ((bp > 0 and bq > 0) or (ap > 0 and aq > 0)):
                 r["bid_p"], r["bid_q"], r["ask_p"], r["ask_q"] = bp, bq, ap, aq
                 r["has_book"] = True
+                r["big_buy"], r["big_sell"] = big_levels_from_bl(bls)
+                r["big_buy_hamt"] = round(sum(z["hamt"] for z in r["big_buy"]), 4)
+                r["big_sell_hamt"] = round(sum(z["hamt"] for z in r["big_sell"]), 4)
                 q, qv, qp = detect_queue(r)
                 if q:
                     r["queue"], r["qvol"], r["qprice"] = q, qv, qp
@@ -692,9 +726,13 @@ def parse_watch(items, ct_map=None, de=None):
                 d_even = base_de if base_de > 19000000 else last_market_day()
             h_even = int(num(it.get("hEven")))
             # بهترین خرید/فروش سطح ۱ از blDs (مثل کد خود TSETMC: ردیف n=1؛ n=0 یعنی دفتر خالی)
-            lv1 = _pick_book_lv1(it.get("blDs") if isinstance(it.get("blDs"), list) else [])
+            bl_raw = it.get("blDs") if isinstance(it.get("blDs"), list) else []
+            lv1 = _pick_book_lv1(bl_raw)
             bid_p, bid_q, ask_p, ask_q = _book_from_lv(lv1)
             has_book = bool(lv1 and ((bid_p > 0 and bid_q > 0) or (ask_p > 0 and ask_q > 0)))
+            big_buy, big_sell = big_levels_from_bl(bl_raw)
+            big_buy_hamt = round(sum(z["hamt"] for z in big_buy), 4)
+            big_sell_hamt = round(sum(z["hamt"] for z in big_sell), 4)
             c = ct_map.get(code) or {}
             bi = num(c.get("bi_v")); si = num(c.get("si_v"))
             bn = num(c.get("bn_v")); sn = num(c.get("sn_v"))
@@ -711,6 +749,8 @@ def parse_watch(items, ct_map=None, de=None):
                 "vol": vol, "val": val, "dEven": d_even, "hEven": h_even,
                 "bid_p": bid_p, "bid_q": bid_q, "ask_p": ask_p, "ask_q": ask_q,
                 "has_book": has_book,
+                "big_buy": big_buy, "big_sell": big_sell,
+                "big_buy_hamt": big_buy_hamt, "big_sell_hamt": big_sell_hamt,
                 "queue": None, "qvol": 0.0, "qprice": 0.0,
                 "bi_v": bi, "si_v": si, "bn_v": bn, "sn_v": sn,
                 "net_i_vol": net_i_vol, "net_i_val": net_i_val,
@@ -1525,6 +1565,13 @@ def demo_tick():
             if queue == "buy":
                 last = pmax
             d = round((last / yest - 1) * 100, 2) if yest else 0
+            bl_demo = [{"n": 1, "pmd": bid_p, "qmd": bid_q, "pmo": ask_p, "qmo": ask_q}]
+            if idx in (7, 8, 11) and bid_p > 2:
+                bl_demo.append({"n": 2, "pmd": bid_p - 1, "qmd": int(4.3e10 / max(1, bid_p - 1)), "pmo": 0, "qmo": 0})
+                bl_demo.append({"n": 3, "pmd": bid_p - 2, "qmd": int(3.4e10 / max(1, bid_p - 2)), "pmo": 0, "qmo": 0})
+            if idx in (9, 10, 12) and queue != "sell":
+                bl_demo.append({"n": 2, "pmd": 0, "qmd": 0, "pmo": ask_p + 1, "qmo": int(5.2e10 / max(1, ask_p + 1))})
+                bl_demo.append({"n": 3, "pmd": 0, "qmd": 0, "pmo": ask_p + 2, "qmo": int(3.1e10 / max(1, ask_p + 2))})
             items.append({
                 "lva": sym, "lvc": name, "insCode": code,
                 "insID": "IRO1DEMO" + str(idx).zfill(3), "yVal": 300, "dEven": today,
@@ -1532,7 +1579,7 @@ def demo_tick():
                 "pdv": last, "pcl": last, "py": yest,
                 "pmx": pmax, "pmn": pmin, "pMax": pmax, "pMin": pmin,
                 "qtj": vol, "qtc": vol * last, "ztt": int(vol / 2000) + 100,
-                "blDs": [{"n": 1, "pmd": bid_p, "qmd": bid_q, "pmo": ask_p, "qmo": ask_q}],
+                "blDs": bl_demo,
             })
             ct_map[code] = {"bi_v": bi, "si_v": si, "bn_v": int(vol * 0.1), "sn_v": int(vol * 0.12),
                             "bi_c": 100, "si_c": 90, "bn_c": 5, "sn_c": 4}
@@ -1910,6 +1957,7 @@ def process_snapshot(rows, ct_map, blocks=None):
     # آستانه حجم از تاریخچه
     avgs = get_avg30(cur_de)
     sell_list, buy_list, smart_rows, vol_rows, smart_in, smart_out = [], [], [], [], [], []
+    big_buy_rows, big_sell_rows = [], []
     day_snap = {}
     for r in rows:
         code, sym, name = r["code"], r["sym"], r["name"]
@@ -1925,6 +1973,7 @@ def process_snapshot(rows, ct_map, blocks=None):
                 "pmin": r["pmin"], "pmax": r["pmax"], "high": 0.0, "low": 0.0, "trades": 0.0,
                 "queue": None, "qvol": 0.0, "qprice": 0.0,
                 "bid_p": r["bid_p"], "bid_q": r["bid_q"], "ask_p": r["ask_p"], "ask_q": r["ask_q"],
+                "big_buy": [], "big_sell": [], "big_buy_hamt": 0.0, "big_sell_hamt": 0.0,
                 "closed": True,
             }
             continue
@@ -2056,6 +2105,17 @@ def process_snapshot(rows, ct_map, blocks=None):
                 smart_in.append(srec)
             elif net_h < 0:
                 smart_out.append(srec)
+        # پول هوشمند — سفارش‌های بزرگ دفتر (دست‌کم ۳ میلیارد تومان)، جدا از پول حقیقی
+        bb, bs = r.get("big_buy") or [], r.get("big_sell") or []
+        if bb or bs:
+            brec = {"code": code, "sym": sym, "name": name, "price": r["last"], "d": r["d"],
+                    "buy_n": len(bb), "buy_levels": bb, "buy_hamt": r.get("big_buy_hamt", 0.0),
+                    "sell_n": len(bs), "sell_levels": bs, "sell_hamt": r.get("big_sell_hamt", 0.0),
+                    "net_hamt": round((r.get("big_buy_hamt") or 0.0) - (r.get("big_sell_hamt") or 0.0), 4)}
+            if bb:
+                big_buy_rows.append(brec)
+            if bs:
+                big_sell_rows.append(brec)
         # جهش حجم — مستقل از دادهٔ حقیقی/حقوقی (فقط به حجم روز و تاریخچه نیاز دارد)
         avg = avgs.get(code)
         ratio = (r["vol"] / avg) if avg and avg > 0 else None
@@ -2102,6 +2162,8 @@ def process_snapshot(rows, ct_map, blocks=None):
     buy_list.sort(key=lambda x: -x["qval_hamt"])
     smart_in.sort(key=lambda x: -x["net_hamt"])
     smart_out.sort(key=lambda x: x["net_hamt"])
+    big_buy_rows.sort(key=lambda x: (-x["buy_hamt"], -x["buy_n"]))
+    big_sell_rows.sort(key=lambda x: (-x["sell_hamt"], -x["sell_n"]))
     vol_rows.sort(key=lambda x: -x["ratio"])
     pos_changes = [num(r.get("d")) for r in rows if r.get("d") is not None and num(r.get("d")) > 0]
     neg_changes = [num(r.get("d")) for r in rows if r.get("d") is not None and num(r.get("d")) < 0]
@@ -2125,6 +2187,8 @@ def process_snapshot(rows, ct_map, blocks=None):
             "buy_queues": buy_list[:80],
             "smart_in": smart_in[:60],
             "smart_out": smart_out[:60],
+            "big_in": big_buy_rows[:100],
+            "big_out": big_sell_rows[:100],
             "smart_rows": smart_rows,
             "volume": vol_rows[:80],
             "day": merged_day,
@@ -2132,6 +2196,7 @@ def process_snapshot(rows, ct_map, blocks=None):
                        "sell_queue": len(sell_list), "buy_queue": len(buy_list),
                        "smart_in": sum(1 for s in smart_rows if s["net_hamt"] > 0),
                        "smart_out": sum(1 for s in smart_rows if s["net_hamt"] < 0),
+                       "big_in": len(big_buy_rows), "big_out": len(big_sell_rows),
                        "vol_spike": sum(1 for v in vol_rows if v["ratio"] >= cfg_effective()["vol_mult"]),
                        "pos": len(pos_changes), "neg": len(neg_changes),
                        "pos_avg": pos_avg, "neg_avg": neg_avg,

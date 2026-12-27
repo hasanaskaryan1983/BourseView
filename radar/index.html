@@ -227,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-        <span id="verBadge" class="pill">نسخه ۲۱</span>
+        <span id="verBadge" class="pill">نسخه ۲۳</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -257,6 +257,15 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
       </div>
       <p class="hint">خالص خرید حقیقی از ClientType TSETMC (حجم خرید حقیقی منهای فروش حقیقی × قیمت). تغییر ستون آخر نسبت به پنجرهٔ پول حقیقی در تنظیمات است. ارزش امروز با میانگین قیمت روز تقریبی است؛ در بازه‌های تاریخی از ارزش دقیق ClientType استفاده می‌شود. دادهٔ ClientType ممکن است چند ثانیه تا چند دقیقه تأخیر داشته باشد.</p>
       <div id="smartBody"></div>
+    </div>
+    <div class="card">
+      <div class="ch"><h2>پول هوشمند (سفارش‌های بالای ۳ میلیارد تومان)</h2>
+        <div class="chips" id="bigToggle" style="margin:0">
+          <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button>
+        </div>
+      </div>
+      <p class="hint">سفارش‌های موجود در دفتر سفارش که ارزش هر ردیف قیمتی‌شان دست‌کم ۳ میلیارد تومان است. «تعداد» یعنی چند قیمت مختلف سفارش بزرگ دارند؛ TSETMC سفارش‌ها را در هر قیمت تجمیع می‌کند و تعداد تک‌تک سفارش‌ها را عمومی نمی‌دهد. این بخش جداست از ورود/خروج پول حقیقی و فقط سفارش‌های بزرگ دفتر را نشان می‌دهد؛ سفارش ممکن است انجام شود یا لغو شود.</p>
+      <div id="bigBody"></div>
     </div>
     <div class="card">
       <div class="ch"><h2>جهش حجم روزانه</h2><span class="muted" id="volCount"></span></div>
@@ -402,12 +411,13 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "22";
+const PAGE_VER = "23";
 let live = null;
 let cfg = null;
 let firstLive = true;
 let curTab = "live";
 let smartMode = "in";
+let bigMode = "in";
 let period = "1d";
 let kind = "volume";
 let topsData = {};
@@ -736,6 +746,21 @@ function renderLive() {
       sm.slice(0, 25).map(r => "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
         "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b class='" + (r.net_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(r.net_hamt, 2) + "</b><small class='" + clsPct(r.delta_hamt) + "'>" + (r.delta_hamt === null || r.delta_hamt === undefined ? "—" : faNum(r.delta_hamt, 2)) + "</small></td><td>" + (r.ratio === null || r.ratio === undefined ? "—" : faNum(r.ratio * 100, 1) + "٪") + "</td></tr>"));
   }
+  // پول هوشمند — سفارش‌های بزرگ دفتر (دست‌کم ۳ میلیارد تومان)
+  const bg = bigMode === "in" ? (live.big_in || []) : (live.big_out || []);
+  if (!(live.counts || {}).book) {
+    $("#bigBody").innerHTML = emptyBox("دفتر سفارش (بهترین خرید/فروش) هنوز نرسیده؛ بخش پول هوشمند بدون آن کار نمی‌کند.");
+  } else if (!bg.length) {
+    $("#bigBody").innerHTML = emptyBox(bigMode === "in" ? "فعلاً سفارش خرید بالای ۳ میلیارد تومانی در دفتر نیست." : "فعلاً سفارش فروش بالای ۳ میلیارد تومانی در دفتر نیست.");
+  } else {
+    const lvTxt = (r) => {
+      const lv = (bigMode === "in" ? r.buy_levels : r.sell_levels) || [];
+      return lv.map(l => "<span style='white-space:nowrap'>" + faPrice(l.p) + " <small>" + faNum((l.q || 0) / 1e6, 2) + " م</small></span>").join("، ");
+    };
+    $("#bigBody").innerHTML = table(["نماد", "قیمت / تغییر", "تعداد سفارش بزرگ", "قیمت سفارش‌ها (حجم م سهم)", "ارزش کل (میلیارد تومان)"],
+      bg.slice(0, 25).map(r => "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
+        "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td class=''><b>" + faNum(bigMode === "in" ? r.buy_n : r.sell_n) + "</b></td><td>" + lvTxt(r) + "</td><td class='" + (bigMode === "in" ? "pos" : "neg") + "'><b>" + faNum((bigMode === "in" ? r.buy_hamt : r.sell_hamt) * 1000, 1) + "</b></td></tr>"));
+  }
   // volume
   const mult = (live.cfg || {}).vol_mult || 2;
   const vmin = (live.cfg || {}).vol_min_hamt || 0;
@@ -772,7 +797,9 @@ document.addEventListener("click", (e) => {
   const tr = e.target.closest("tr.row");
   if (tr && tr.dataset.code) { openSymbol(tr.dataset.code); return; }
   const sm = e.target.closest("#smartToggle button");
-  if (sm) { smartMode = sm.dataset.m; $$("#smartToggle button").forEach(b => b.classList.toggle("on", b === sm)); renderLive(); }
+  if (sm) { smartMode = sm.dataset.m; $$("#smartToggle button").forEach(b => b.classList.toggle("on", b === sm)); renderLive(); return; }
+  const bg = e.target.closest("#bigToggle button");
+  if (bg) { bigMode = bg.dataset.m; $$("#bigToggle button").forEach(b => b.classList.toggle("on", b === bg)); renderLive(); return; }
 });
 function renderHeader() {
   if (!live) return;
