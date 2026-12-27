@@ -227,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-        <span id="verBadge" class="pill">نسخه ۲۳</span>
+        <span id="verBadge" class="pill">نسخه ۲۴</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -239,6 +239,15 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <!-- live -->
   <section id="tab-live" class="tab active">
     <div class="stats" id="statChips"></div>
+    <div class="card">
+      <div class="ch"><h2>پول هوشمند (سفارش‌های بالای ۳ میلیارد تومان)</h2>
+        <div class="chips" id="bigToggle" style="margin:0">
+          <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button>
+        </div>
+      </div>
+      <p class="hint">سفارش‌های موجود در دفتر سفارش که ارزش هر ردیف قیمتی‌شان دست‌کم ۳ میلیارد تومان است. «تعداد» یعنی چند قیمت مختلف سفارش بزرگ دارند؛ TSETMC سفارش‌ها را در هر قیمت تجمیع می‌کند و تعداد تک‌تک سفارش‌ها را عمومی نمی‌دهد. این بخش جداست از ورود/خروج پول حقیقی و فقط سفارش‌های بزرگ دفتر را نشان می‌دهد؛ سفارش ممکن است انجام شود یا لغو شود.</p>
+      <div id="bigBody"></div>
+    </div>
     <div class="card">
       <div class="ch"><h2>صف فروش</h2><span class="muted" id="sqCount"></span></div>
       <p class="hint">فقط سهم‌هایی که قیمت آخرشان دقیقاً روی کف مجاز است و سفارش فروش واقعی روی همان قیمت دارند. اگر صف در پنجرهٔ تنظیم‌شده به‌اندازهٔ قابل توجهی آب شود، نشان «در حال جمع شدن» می‌گیرد و هشدار ثبت می‌شود.</p>
@@ -257,15 +266,6 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
       </div>
       <p class="hint">خالص خرید حقیقی از ClientType TSETMC (حجم خرید حقیقی منهای فروش حقیقی × قیمت). تغییر ستون آخر نسبت به پنجرهٔ پول حقیقی در تنظیمات است. ارزش امروز با میانگین قیمت روز تقریبی است؛ در بازه‌های تاریخی از ارزش دقیق ClientType استفاده می‌شود. دادهٔ ClientType ممکن است چند ثانیه تا چند دقیقه تأخیر داشته باشد.</p>
       <div id="smartBody"></div>
-    </div>
-    <div class="card">
-      <div class="ch"><h2>پول هوشمند (سفارش‌های بالای ۳ میلیارد تومان)</h2>
-        <div class="chips" id="bigToggle" style="margin:0">
-          <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button>
-        </div>
-      </div>
-      <p class="hint">سفارش‌های موجود در دفتر سفارش که ارزش هر ردیف قیمتی‌شان دست‌کم ۳ میلیارد تومان است. «تعداد» یعنی چند قیمت مختلف سفارش بزرگ دارند؛ TSETMC سفارش‌ها را در هر قیمت تجمیع می‌کند و تعداد تک‌تک سفارش‌ها را عمومی نمی‌دهد. این بخش جداست از ورود/خروج پول حقیقی و فقط سفارش‌های بزرگ دفتر را نشان می‌دهد؛ سفارش ممکن است انجام شود یا لغو شود.</p>
-      <div id="bigBody"></div>
     </div>
     <div class="card">
       <div class="ch"><h2>جهش حجم روزانه</h2><span class="muted" id="volCount"></span></div>
@@ -411,7 +411,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "23";
+const PAGE_VER = "24";
 let live = null;
 let cfg = null;
 let firstLive = true;
