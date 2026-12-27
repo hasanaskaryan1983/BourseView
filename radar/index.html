@@ -227,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-        <span id="verBadge" class="pill">نسخه ۲۶</span>
+        <span id="verBadge" class="pill">نسخه ۲۷</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -242,10 +242,10 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
     <div class="card">
       <div class="ch"><h2>پول هوشمند (معاملات انجام‌شدهٔ بالای ۳ میلیارد تومان)</h2>
         <div class="chips" id="bigToggle" style="margin:0">
-          <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button>
+          <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button><button data-m="edge">سقف/کف (بی‌جهت)</button>
         </div>
       </div>
-      <p class="hint">از فهرست معاملات انجام‌شدهٔ امروز TSETMC. معاملات پشت‌سرهم هم‌قیمت (با فاصلهٔ حداکثر ۲ دقیقه) یک معامله حساب می‌شوند؛ اگر ارزش مجموعشان دست‌کم ۳ میلیارد تومان باشد، «معاملهٔ بزرگ» است. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها قیمت انجام معامله است. TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. این بخش جداست از ورود/خروج پول حقیقی.</p>
+      <p class="hint">از فهرست معاملات انجام‌شدهٔ امروز TSETMC. معاملات پشت‌سرهم هم‌قیمت (با فاصلهٔ حداکثر ۲ دقیقه) یک معامله حساب می‌شوند؛ اگر ارزش مجموعشان دست‌کم ۳ میلیارد تومان باشد، «معاملهٔ بزرگ» است. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها قیمت انجام معامله است. TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. معاملات بزرگ روی سقف یا کف مجاز قیمت چون قیمت در آن‌ها بالا/پایین نمی‌رود، در تب «سقف/کف (بی‌جهت)» جدا و بدون حدس جهت نشان داده می‌شوند و در ورود/خروج حساب نمی‌شوند. ستون «خالص پول حقیقی امروز» همان سهم را کنار هر ردیف نشان می‌دهد تا مقایسه ممکن باشد. این بخش جداست از ورود/خروج پول حقیقی.</p>
       <div id="bigBody"></div>
     </div>
     <div class="card">
@@ -411,7 +411,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "26";
+const PAGE_VER = "27";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -614,15 +614,19 @@ function renderSymbol(s) {
 
 /* ---------- card lists (click on live stat cards) ---------- */
 function bigTable(items, mode) {
+  const edge = mode === "edge";
   const lvTxt = (r) => {
-    const lv = (mode === "in" ? r.buy_levels : r.sell_levels) || [];
-    return lv.map(l => "<span style='white-space:nowrap'>" + faPrice(l.p) + " <small>" + faNum(l.n || 1) + "× · " + faNum((l.q || 0) / 1e6, 2) + " م</small></span>").join("، ");
+    const lv = (edge ? r.edge_levels : mode === "in" ? r.buy_levels : r.sell_levels) || [];
+    return lv.map(l => "<span style='white-space:nowrap'>" + faPrice(l.p) + " <small>" + faNum(l.n || 1) + "× · " + faNum((l.q || 0) / 1e6, 2) + " م" + (edge ? (l.e === "min" ? " · کف" : " · سقف") : "") + "</small></span>").join("، ");
   };
-  return table(["نماد", "قیمت / تغییر", "تعداد معاملهٔ بزرگ", "قیمت معاملات (تعداد × حجم م سهم)", "ارزش کل (میلیارد تومان)"],
+  const netTxt = (r) => (r.net_i_hamt === null || r.net_i_hamt === undefined) ? "—" : "<b class='" + (r.net_i_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(r.net_i_hamt, 2) + "</b>";
+  const nKey = edge ? "edge_n" : (mode === "in" ? "buy_n" : "sell_n");
+  const hKey = edge ? "edge_hamt" : (mode === "in" ? "buy_hamt" : "sell_hamt");
+  return table(["نماد", "قیمت / تغییر", "تعداد معاملهٔ بزرگ", "قیمت معاملات (تعداد × حجم م سهم)", "ارزش کل (میلیارد تومان)", "خالص پول حقیقی امروز (همت)"],
     items.map(r => "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
-      "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b>" + faNum(mode === "in" ? r.buy_n : r.sell_n) + "</b></td><td>" + lvTxt(r) + "</td><td class='" + (mode === "in" ? "pos" : "neg") + "'><b>" + faNum((mode === "in" ? r.buy_hamt : r.sell_hamt) * 1000, 1) + "</b></td></tr>"));
+      "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b>" + faNum(r[nKey] || 0) + "</b></td><td>" + lvTxt(r) + "</td><td class='" + (edge ? "gd" : (mode === "in" ? "pos" : "neg")) + "'><b>" + faNum((r[hKey] || 0) * 1000, 1) + "</b></td><td>" + netTxt(r) + "</td></tr>"));
 }
-const CARD_TITLES = {stocks:"همهٔ سهم‌های رصدشده", pos:"رنج مثبت — سهم‌های مثبت", neg:"رنج منفی — سهم‌های منفی", sell:"صف فروش", buy:"صف خرید", smart_in:"ورود پول حقیقی", smart_out:"خروج پول حقیقی", big_in:"ورود پول هوشمند — معاملات بزرگ انجام‌شدهٔ امروز", big_out:"خروج پول هوشمند — معاملات بزرگ انجام‌شدهٔ امروز", block:"معاملات بلوکی سهام", vol:"جهش حجم"};
+const CARD_TITLES = {stocks:"همهٔ سهم‌های رصدشده", pos:"رنج مثبت — سهم‌های مثبت", neg:"رنج منفی — سهم‌های منفی", sell:"صف فروش", buy:"صف خرید", smart_in:"ورود پول حقیقی", smart_out:"خروج پول حقیقی", big_in:"ورود پول هوشمند — معاملات بزرگ انجام‌شدهٔ امروز", big_out:"خروج پول هوشمند — معاملات بزرگ انجام‌شدهٔ امروز", big_edge:"معاملات بزرگ روی سقف/کف مجاز — بی‌جهت (خنثی)", block:"معاملات بلوکی سهام", vol:"جهش حجم"};
 async function openCardList(kind) {
   const m = $("#modal");
   $("#modalBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال دریافت فهرست…</div>";
@@ -651,8 +655,8 @@ function renderCardList(kind, items) {
     h += table(["نماد", "قیمت / تغییر", "خالص امروز (همت)", "تغییر پنجره", "سهم خرید"], items.map(r =>
       "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
       "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b class='" + (r.net_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(r.net_hamt, 2) + "</b></td><td class='" + clsPct(r.delta_hamt) + "'>" + (r.delta_hamt === null || r.delta_hamt === undefined ? "—" : faNum(r.delta_hamt, 2)) + "</td><td>" + (r.ratio === null || r.ratio === undefined ? "—" : faNum(r.ratio * 100, 1) + "٪") + "</td></tr>"));
-  } else if (kind === "big_in" || kind === "big_out") {
-    h += bigTable(items, kind === "big_in" ? "in" : "out");
+  } else if (kind === "big_in" || kind === "big_out" || kind === "big_edge") {
+    h += bigTable(items, kind === "big_in" ? "in" : kind === "big_out" ? "out" : "edge");
   } else if (kind === "block") {
     h += table(["نماد", "حجم (م سهم)", "قیمت", "ارزش (همت)", "زمان"], items.map(r =>
       "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
@@ -733,6 +737,7 @@ function renderLive() {
     card("smart_out", faNum(c.smart_out || 0), "neg", "خروج پول حقیقی", "") +
     card("big_in", faNum(c.big_in || 0), "pos", "ورود پول هوشمند", "<div class='sub'>خرید بالای ۳ میلیارد</div>") +
     card("big_out", faNum(c.big_out || 0), "neg", "خروج پول هوشمند", "<div class='sub'>فروش بالای ۳ میلیارد</div>") +
+    card("big_edge", faNum(c.big_edge || 0), "", "معاملات بزرگ سقف/کف", "<div class='sub'>بی‌جهت (خنثی)</div>") +
     card("vol", faNum(c.vol_spike || 0), "or", "جهش حجم", "") +
     card("block", faNum(blkValid.length), "gd", "معاملات بلوکی", "<div class='sub'>فقط سهام</div>");
 
@@ -766,7 +771,7 @@ function renderLive() {
         "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b class='" + (r.net_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(r.net_hamt, 2) + "</b><small class='" + clsPct(r.delta_hamt) + "'>" + (r.delta_hamt === null || r.delta_hamt === undefined ? "—" : faNum(r.delta_hamt, 2)) + "</small></td><td>" + (r.ratio === null || r.ratio === undefined ? "—" : faNum(r.ratio * 100, 1) + "٪") + "</td></tr>"));
   }
   // پول هوشمند — معاملات انجام‌شدهٔ امروز با ارزش رکورد دست‌کم ۳ میلیارد تومان
-  const bg = bigMode === "in" ? (live.big_in || []) : (live.big_out || []);
+  const bg = bigMode === "edge" ? (live.big_edge || []) : (bigMode === "in" ? (live.big_in || []) : (live.big_out || []));
   const dg = live.big_diag || {};
   let dgTxt = "";
   if (dg.ts) {
@@ -779,7 +784,7 @@ function renderLive() {
   if (!bg.length) {
     const done = (live.counts || {}).big_done;
     $("#bigBody").innerHTML = emptyBox(done
-      ? (bigMode === "in" ? "امروز (تا این لحظه) معاملهٔ خرید بالای ۳ میلیارد تومانی انجام نشده." : "امروز (تا این لحظه) معاملهٔ فروش بالای ۳ میلیارد تومانی انجام نشده.") + dgTxt
+      ? (bigMode === "edge" ? "امروز (تا این لحظه) معاملهٔ بزرگ بالای ۳ میلیارد تومانی روی سقف یا کف مجاز انجام نشده." : bigMode === "in" ? "امروز (تا این لحظه) معاملهٔ خرید بالای ۳ میلیارد تومانی انجام نشده." : "امروز (تا این لحظه) معاملهٔ فروش بالای ۳ میلیارد تومانی انجام نشده.") + dgTxt
       : "فهرست معاملات امروز TSETMC هنوز نرسیده یا در دسترس نیست؛ تا رسیدن آن عددی ساخته نمی‌شود." + dgTxt);
   } else {
     $("#bigBody").innerHTML = bigTable(bg.slice(0, 25), bigMode);
