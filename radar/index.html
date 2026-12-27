@@ -118,6 +118,12 @@ main{max-width:820px; margin:0 auto; padding:8px 11px 10px}
 .reasonList li span{color:var(--txt2)} .reasonList li b{font-weight:600; font-variant-numeric:tabular-nums}
 .rsiBox{background:rgba(9,16,29,.55); border:1px solid var(--line); border-radius:13px; padding:9px 10px; margin:8px 0; font-size:11.5px; color:var(--txt2); line-height:1.9}
 .rsiBox b{color:var(--txt)}
+.indSub{font-size:11px; color:var(--txt2); font-weight:600; margin:10px 0 2px}
+.indGroups{display:flex; flex-direction:column; gap:5px; margin:4px 0 2px}
+.indGroup{display:flex; align-items:center; gap:7px}
+.indGroup .indGLab{flex:none; width:64px; font-size:10.5px; color:var(--dim)}
+.indGroup .chips{margin:0; flex:1}
+#indRsi50{grid-template-columns:repeat(3,1fr)}
 .chips{display:flex; flex-wrap:wrap; gap:5px; margin:3px 0 8px}
 .chips button{padding:4px 10px; font-size:11.5px; border-radius:11px}
 .tblwrap{overflow:auto; border-radius:12px; border:1px solid var(--line); background:rgba(7,13,24,.45); scrollbar-width:thin; scrollbar-color:#2b4162 transparent; -webkit-overflow-scrolling:touch}
@@ -221,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-  <span id="verBadge" class="pill">نسخه ۱۷</span>
+        <span id="verBadge" class="pill">نسخه ۱۸</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -281,14 +287,23 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <section id="tab-ind" class="tab">
     <div class="card">
       <div class="ch"><h2>تحلیل EMA و RSI</h2><span class="muted" id="indUpd"></span></div>
-      <div class="chips" id="indSections">
-        <button data-sec="ema_d" class="on">EMA روزانه</button>
-        <button data-sec="ema_w">EMA هفتگی</button>
-        <button data-sec="ema_m">EMA ماهانه</button>
-        <button data-sec="rsi_d">RSI روزانه</button>
-        <button data-sec="rsi_w">RSI هفتگی</button>
-        <button data-sec="rsi_m">RSI ماهانه</button>
-        <button data-sec="common">مشترک EMA و RSI</button>
+      <div class="indSub">کادرهای RSI ۵۰ یا کمتر</div>
+      <div class="stats" id="indRsi50"></div>
+      <div class="indSub">بخش‌های تحلیل</div>
+      <div id="indSections" class="indGroups">
+        <div class="indGroup"><span class="indGLab">EMA</span><div class="chips">
+          <button data-sec="ema_d" class="on">روزانه</button>
+          <button data-sec="ema_w">هفتگی</button>
+          <button data-sec="ema_m">ماهانه</button>
+        </div></div>
+        <div class="indGroup"><span class="indGLab">RSI برگشتی</span><div class="chips">
+          <button data-sec="rsi_d">روزانه</button>
+          <button data-sec="rsi_w">هفتگی</button>
+          <button data-sec="rsi_m">ماهانه</button>
+        </div></div>
+        <div class="indGroup"><span class="indGLab">ترکیبی</span><div class="chips">
+          <button data-sec="common">مشترک EMA و RSI</button>
+        </div></div>
       </div>
       <div id="indSummary"></div>
       <div id="indControls"></div>
@@ -387,7 +402,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "17";
+const PAGE_VER = "18";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -938,7 +953,7 @@ const IND_TF_KEY = {d: "daily", w: "weekly", m: "monthly"};
 async function loadIndicators(force) {
   if (indData) renderIndicators();
   else $("#indBody").innerHTML = "<div class='empty'><span class='loader'></span> در حال محاسبهٔ اندیکاتورهای روند…</div>";
-  if (indData && !force && cacheFresh(indData._ts, indTtl())) return;
+  if (indData && !force && indData.rsi50 && cacheFresh(indData._ts, indTtl())) return;
   if (indLoading) return;
   indLoading = true;
   try {
@@ -968,10 +983,15 @@ function renderIndicators() {
   const rc = indData.rsi_counts || {};
   const ec = (indData.ema || {}).counts || {};
   const cc = (indData.common || {}).counts || {};
-  $("#indSummary").innerHTML = "<div class='chips' style='margin-top:2px'>" +
-    "<span class='pill'>EMA(۹/۲۱) ورود صعودی: روزانه <b class='pos'>" + faNum(ec.daily || 0) + "</b> · هفتگی <b>" + faNum(ec.weekly || 0) + "</b> · ماهانه <b>" + faNum(ec.monthly || 0) + "</b></span>" +
-    "<span class='pill'>RSI روزانه: <b class='bl'>" + faNum(rc.oversold || 0) + " ≤۳۰</b> · <b>" + faNum(rc.low || 0) + " ۳۰–۴۵</b> · <b>" + faNum(rc.neutral || 0) + " ۴۵–۵۵</b> · <b>" + faNum(rc.up || 0) + " ۵۵–۷۰</b> · <b class='neg'>" + faNum(rc.overbought || 0) + " ≥۷۰</b></span>" +
-    "<span class='pill'>مشترک RSI و EMA: روزانه <b>" + faNum(cc.daily || 0) + "</b> · هفتگی <b>" + faNum(cc.weekly || 0) + "</b> · ماهانه <b>" + faNum(cc.monthly || 0) + "</b></span>" +
+  const r50 = indData.rsi50 || {};
+  const r50c = r50.counts || {};
+  const r50el = $("#indRsi50");
+  if (r50el) r50el.innerHTML = ["daily", "weekly", "monthly"].map(k =>
+    "<div class='stat' data-rsi50='" + k + "' role='button' tabindex='0'><b class='bl'>" + faNum(r50c[k] || 0) + "</b><span>RSI " + IND_TF_LABEL[k] + " ≤ ۵۰</span><div class='sub'>برای دیدن نمادها بزنید</div></div>").join("");
+  $("#indSummary").innerHTML = "<div class='rsiBox'>" +
+    "<div>EMA(۹/۲۱) ورود صعودی: روزانه <b class='pos'>" + faNum(ec.daily || 0) + "</b> · هفتگی <b class='pos'>" + faNum(ec.weekly || 0) + "</b> · ماهانه <b class='pos'>" + faNum(ec.monthly || 0) + "</b></div>" +
+    "<div>RSI(۱۴) روزانه: <b class='bl'>" + faNum(rc.oversold || 0) + " ≤۳۰</b> · <b>" + faNum(rc.low || 0) + " ۳۰–۴۵</b> · <b>" + faNum(rc.neutral || 0) + " ۴۵–۵۵</b> · <b>" + faNum(rc.up || 0) + " ۵۵–۷۰</b> · <b class='neg'>" + faNum(rc.overbought || 0) + " ≥۷۰</b></div>" +
+    "<div>مشترک RSI برگشتی و EMA: روزانه <b>" + faNum(cc.daily || 0) + "</b> · هفتگی <b>" + faNum(cc.weekly || 0) + "</b> · ماهانه <b>" + faNum(cc.monthly || 0) + "</b></div>" +
     "</div>";
   const prep = indData.prep || {};
   const allDaily = indData.daily || [];
@@ -1043,6 +1063,19 @@ function renderCommonSection() {
   if (list.length) $("#indBody").innerHTML = commonTable(list);
   else $("#indBody").innerHTML = emptyBox("در کندل " + name + " هیچ سهمی هم‌زمان سیگنال RSI و EMA نداشته است.");
   $("#indHint").textContent = "این بخش فقط اشتراک دو فهرست است: هم RSI(۱۴) در ناحیهٔ کم‌فشار بوده و نسبت به کندل قبل بالا آمده، هم EMA ۹ از EMA ۲۱ به بالا کراس کرده. چون دو شرط باید در یک کندل جمع شوند، تعداد کم است و در بعضی روزها خالی می‌ماند. این جدول تحلیل است، نه توصیهٔ خرید یا فروش.";
+}
+$("#indRsi50").onclick = (e) => { const c = e.target.closest("[data-rsi50]"); if (c) openRsi50(c.dataset.rsi50); };
+function openRsi50(tf) {
+  const R50 = (indData && indData.rsi50) || {};
+  const list = R50[tf] || [];
+  const name = IND_TF_LABEL[tf] || tf;
+  const m = $("#modal");
+  let h = "<h2 style='margin:4px 0 2px;font-size:16px'>RSI " + name + " ۵۰ یا کمتر <span class='muted' style='font-weight:400'>(" + faNum(list.length) + " نماد)</span></h2>";
+  h += "<div class='muted'>سهم‌هایی که RSI(۱۴) " + name + " آن‌ها ۵۰ یا کمتر است؛ مرتب‌شده از کم‌ترین RSI. روی هر ردیف بزنید تا جزئیات نماد باز شود. این جدول تحلیل است، نه توصیهٔ خرید یا فروش.</div>";
+  if (!list.length) h += emptyBox("هیچ سهمی با RSI " + name + " ۵۰ یا کمتر پیدا نشد.");
+  else h += rsiTable(list);
+  $("#modalBody").innerHTML = h;
+  m.classList.remove("hidden");
 }
 function rsiTable(list) {
   return table(["نماد", "قیمت", "تغییر امروز", "RSI", "RSI قبلی", "وضعیت"], list.map(r => {

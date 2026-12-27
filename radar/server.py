@@ -44,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "17"
+APP_VER = "18"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -2907,15 +2907,24 @@ def _indicators_compute():
     ema_pos = {"daily": 0, "weekly": 0, "monthly": 0}
     rsi_lists = {"daily": [], "weekly": [], "monthly": []}
     rsi_lowest = {"daily": [], "weekly": [], "monthly": []}
+    rsi50 = {"daily": [], "weekly": [], "monthly": []}
     rsi_sig_counts = {"daily": 0, "weekly": 0, "monthly": 0}
     common = {"daily": [], "weekly": [], "monthly": []}
     rsi_counts = {"oversold": 0, "low": 0, "neutral": 0, "up": 0, "overbought": 0}
     m_low = 0
 
+    def _slim50(rec):
+        return {"code": rec["code"], "sym": rec["sym"], "name": rec["name"], "price": rec["price"],
+                "chg": rec.get("chg"), "rsi": rec.get("rsi"), "rsi_prev": rec.get("rsi_prev"),
+                "zone": rec.get("zone")}
+
     def collect(rec, tf, rsi_max):
         s = _slim(rec)
-        if rec.get("rsi") is not None:
+        r = rec.get("rsi")
+        if r is not None:
             rsi_lowest[tf].append(s)
+            if r <= 50:
+                rsi50[tf].append(_slim50(rec))
         e9 = rec.get("ema9"); e21 = rec.get("ema21")
         pos = e9 is not None and e21 is not None and e9 > e21
         if pos:
@@ -2978,6 +2987,7 @@ def _indicators_compute():
     for tf in ("daily", "weekly", "monthly"):
         ema_lists[tf].sort(key=lambda x: (-(x.get("score") or 0), _gap_key(x)))
         rsi_lists[tf].sort(key=lambda x: (x.get("rsi") if x.get("rsi") is not None else 999))
+        rsi50[tf].sort(key=lambda x: (x.get("rsi") if x.get("rsi") is not None else 999))
         rsi_lowest[tf].sort(key=lambda x: (x.get("rsi") if x.get("rsi") is not None else 999))
         rsi_lowest[tf] = rsi_lowest[tf][:15]
         common[tf].sort(key=lambda x: (-(x.get("score") or 0), _gap_key(x)))
@@ -2991,6 +3001,8 @@ def _indicators_compute():
                     "weekly": rsi_lists["weekly"][:80], "weekly_lowest": rsi_lowest["weekly"],
                     "monthly": rsi_lists["monthly"][:80], "monthly_lowest": rsi_lowest["monthly"],
                     "monthly_low": m_low, "counts": rsi_sig_counts},
+            "rsi50": {"daily": rsi50["daily"], "weekly": rsi50["weekly"], "monthly": rsi50["monthly"],
+                      "counts": {k: len(v) for k, v in rsi50.items()}},
             "ema": {"daily": ema_lists["daily"][:80], "weekly": ema_lists["weekly"][:80],
                     "monthly": ema_lists["monthly"][:80],
                     "counts": {k: len(v) for k, v in ema_lists.items()}, "positive": ema_pos},
