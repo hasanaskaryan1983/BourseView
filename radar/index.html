@@ -227,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-        <span id="verBadge" class="pill">نسخه ۲۹</span>
+        <span id="verBadge" class="pill">نسخه ۳۰</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -245,7 +245,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
           <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button>
         </div>
       </div>
-      <p class="hint">از فهرست معاملات انجام‌شدهٔ امروز TSETMC. «معاملهٔ بزرگ» یعنی یک معاملهٔ تکی با ارزش دست‌کم آستانه، یا حداکثر ۱۵ معاملهٔ هم‌قیمت پشت‌سرهم در بازهٔ حداکثر ۶۰ ثانیه (فاصلهٔ هر دو معاملهٔ پشت‌سرهم حداکثر ۲۰ ثانیه) که جمعشان به آستانه برسد؛ معاملات خردهٔ پراکنده با هم جمع نمی‌شوند. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها قیمت انجام معامله است. TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. این بخش جداست از ورود/خروج پول حقیقی.</p>
+      <p class="hint">از فهرست معاملات انجام‌شدهٔ امروز TSETMC. معاملات پشت‌سرهم هم‌قیمت (با فاصلهٔ حداکثر ۲ دقیقه) یک معامله حساب می‌شوند؛ اگر ارزش مجموعشان دست‌کم آستانه باشد، «معاملهٔ بزرگ» است. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها قیمت انجام معامله است. TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. این بخش جداست از ورود/خروج پول حقیقی.</p>
       <div class="chips" style="margin:0 0 8px; align-items:center">
         <label for="bigMinIn" class="muted" style="font-size:12px">حداقل ارزش هر معاملهٔ بزرگ (میلیارد تومان):</label>
         <input id="bigMinIn" type="number" step="any" min="0.1" inputmode="decimal" style="width:80px; padding:4px 6px">
@@ -418,7 +418,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "29";
+const PAGE_VER = "30";
 let live = null;
 let cfg = null;
 let firstLive = true;

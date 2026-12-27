@@ -44,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "29"
+APP_VER = "30"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "big_in", "big_out", "volume",
              "blocks", "block_status", "big_done_ts", "big_diag", "source")
@@ -1416,13 +1416,7 @@ def fetch_blocks(timeout=6):
 
 # ------------------------------------------------ پول هوشمند: معاملات بزرگ انجام‌شدهٔ امروز
 BIG_DONE_TTL = 120          # کش هر نماد (ثانیه)
-# یک معاملهٔ بزرگ = یک معاملهٔ تکی با ارزش ≥ آستانه، یا گروهی از معاملات هم‌قیمت پشت‌سرهم
-# (حداکثر BIG_GROUP_PARTS رکورد، فاصلهٔ هر دو رکورد پشت‌سرهم حداکثر BIG_GROUP_SEC ثانیه،
-#  فاصلهٔ اولین تا آخرین رکورد حداکثر BIG_GROUP_SPAN ثانیه) که جمعشان ≥ آستانه است.
-# به این ترتیب معاملات خردهٔ پراکنده در طول روز با هم جمع نمی‌شوند.
-BIG_GROUP_SEC = 20          # حداکثر فاصلهٔ زمانی (ثانیه) بین دو معاملهٔ پشت‌سرهم یک گروه
-BIG_GROUP_SPAN = 60         # حداکثر فاصلهٔ اولین تا آخرین معاملهٔ یک گروه (ثانیه)
-BIG_GROUP_PARTS = 15        # حداکثر تعداد رکورد معامله در یک گروه
+BIG_GROUP_SEC = 120         # معاملات هم‌قیمت با فاصلهٔ حداکثر این مقدار (ثانیه) یک معاملهٔ بزرگ حساب می‌شوند
 BIG_DONE = {"day": 0, "items": {}, "lock": threading.Lock()}
 
 
@@ -1466,9 +1460,8 @@ def fetch_today_trades(code, de=0):
 
 
 def big_done_from_trades(trades, ref_price=0.0, th_hamt=None):
-    """معاملات بزرگ انجام‌شدهٔ امروز. هر معاملهٔ تکی با ارزش ≥ آستانه «بزرگ» است.
-    گروه حداکثر BIG_GROUP_PARTS معاملهٔ هم‌قیمت پشت‌سرهم در بازهٔ حداکثر BIG_GROUP_SPAN ثانیه
-    (فاصلهٔ هر دو معاملهٔ پشت‌سرهم حداکثر BIG_GROUP_SEC ثانیه) هم اگر جمعشان ≥ آستانه باشد یک «معاملهٔ بزرگ» است."""
+    """معاملات بزرگ انجام‌شدهٔ امروز: معاملات پشت‌سرهم هم‌قیمت (با فاصلهٔ حداکثر BIG_GROUP_SEC ثانیه)
+    یک معامله حساب می‌شوند؛ اگر ارزش مجموعشان دست‌کم آستانه باشد، «معاملهٔ بزرگ» است."""
     th_h = BIG_ORDER_HAMT if th_hamt is None else float(th_hamt)
     th = th_h * HAMT
     tr = []
@@ -1489,15 +1482,13 @@ def big_done_from_trades(trades, ref_price=0.0, th_hamt=None):
     groups = []
     for sec, _, p, q in tr:
         g = groups[-1] if groups else None
-        if g and g["p"] == p and g["n"] < BIG_GROUP_PARTS \
-                and (sec <= 0 or g["last"] <= 0 or sec - g["last"] <= BIG_GROUP_SEC) \
-                and not (sec > 0 and g["first"] > 0 and sec - g["first"] > BIG_GROUP_SPAN) \
+        if g and g["p"] == p and (sec <= 0 or g["last"] <= 0 or sec - g["last"] <= BIG_GROUP_SEC) \
                 and not (sec > 0 and g["last"] > 0 and sec < g["last"]):
-            g["q"] += q; g["val"] += p * q; g["n"] += 1
+            g["q"] += q; g["val"] += p * q
             if sec > 0:
                 g["last"] = sec
         else:
-            groups.append({"p": p, "q": q, "val": p * q, "n": 1, "first": sec, "last": sec})
+            groups.append({"p": p, "q": q, "val": p * q, "last": sec})
     prev_p = None; prev_side = None
     buys = {}; sells = {}; max_group = max([g["val"] for g in groups] or [0.0])
     for g in groups:
