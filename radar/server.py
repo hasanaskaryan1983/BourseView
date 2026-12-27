@@ -44,10 +44,10 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "25"
+APP_VER = "26"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "big_in", "big_out", "volume",
-             "blocks", "block_status", "big_done_ts", "source")
+             "blocks", "block_status", "big_done_ts", "big_diag", "source")
 
 CDN = "https://cdn.tsetmc.com/api"
 HDR = {
@@ -137,6 +137,7 @@ STATE = {
     "big_out": [],
     "big_done": {},
     "big_done_ts": None,
+    "big_diag": {},
     "volume": [],
     "blocks": [],
     "block_status": {"ok": False, "msg": "هنوز بررسی نشده", "ts": None},
@@ -1412,6 +1413,7 @@ def fetch_blocks(timeout=6):
 
 # ------------------------------------------------ پول هوشمند: معاملات بزرگ انجام‌شدهٔ امروز
 BIG_DONE_TTL = 120          # کش هر نماد (ثانیه)
+BIG_GROUP_SEC = 120         # معاملات هم‌قیمت با فاصلهٔ حداکثر این مقدار (ثانیه) یک معاملهٔ بزرگ حساب می‌شوند
 BIG_DONE = {"day": 0, "items": {}, "lock": threading.Lock()}
 
 
@@ -1426,50 +1428,73 @@ def _trade_side(p, prev_p, prev_side, ref):
     return "buy" if (ref <= 0 or p >= ref) else "sell"
 
 
+def _hhmmss_sec(h):
+    """hEven (مثل ۹۰۰۱۸ یعنی ۰۹:۰۰:۱۸) را به ثانیه از نیمه‌شب تبدیل می‌کند."""
+    h = int(h or 0)
+    if h <= 0:
+        return 0
+    return (h // 10000) * 3600 + ((h // 100) % 100) * 60 + (h % 100)
+
+
 def fetch_today_trades(code, de=0):
-    """فهرست معاملات آخرین روز معاملاتی یک نماد از TSETMC (Trade/GetTrade؛ در نبودش GetTradeHistory)."""
+    """فهرست معاملات امروز/آخرین روز یک نماد از TSETMC (اول GetTradeHistory همان روز، بعد GetTrade)."""
     rows = None
-    try:
-        j = get_json(f"{CDN}/Trade/GetTrade/{code}", timeout=6, retries=0)
-        if isinstance(j, dict):
-            rows = j.get("trade")
-    except Exception:
-        rows = None
-    if (not isinstance(rows, list) or not rows) and de and de > 19000000:
+    if de and de > 19000000:
         try:
-            j = get_json(f"{CDN}/Trade/GetTradeHistory/{code}/{de}/false", timeout=6, retries=0)
+            j = get_json(f"{CDN}/Trade/GetTradeHistory/{code}/{de}/false", timeout=10, retries=0)
             if isinstance(j, dict):
                 rows = j.get("tradeHistory")
+        except Exception:
+            rows = None
+    if not isinstance(rows, list) or not rows:
+        try:
+            j = get_json(f"{CDN}/Trade/GetTrade/{code}", timeout=8, retries=0)
+            if isinstance(j, dict):
+                rows = j.get("trade")
         except Exception:
             rows = None
     return rows if isinstance(rows, list) else []
 
 
 def big_done_from_trades(trades, ref_price=0.0):
-    """معاملات انجام‌شده‌ای که ارزش هر رکوردشان دست‌کم ۳ میلیارد تومان است؛ تجمیع بر اساس قیمت."""
+    """معاملات بزرگ انجام‌شدهٔ امروز: معاملات پشت‌سرهم هم‌قیمت (با فاصلهٔ حداکثر BIG_GROUP_SEC ثانیه)
+    یک معامله حساب می‌شوند؛ اگر ارزش مجموعشان دست‌کم ۳ میلیارد تومان باشد، «معاملهٔ بزرگ» است."""
     th = BIG_ORDER_HAMT * HAMT
     tr = []
+    rows_n = 0
     for t in trades or []:
         if not isinstance(t, dict):
             continue
+        rows_n += 1
         if num(t.get("canceled")) > 0:
             continue
         q = num(t.get("qTitTran")); p = num(t.get("pTran"))
         if q <= 0 or p <= 0:
             continue
-        tr.append((num(t.get("hEven")), num(t.get("nTran")), p, q))
+        tr.append((_hhmmss_sec(t.get("hEven")), num(t.get("nTran")), p, q))
     tr.sort(key=lambda x: (x[0], x[1]))
+    max_single = max([p * q for _, _, p, q in tr] or [0.0])
+    # گروه‌بندی رکوردهای هم‌قیمت و نزدیک به هم (تفکیک اجرای یک سفارش بزرگ به چند رکورد)
+    groups = []
+    for sec, _, p, q in tr:
+        g = groups[-1] if groups else None
+        if g and g["p"] == p and (sec <= 0 or g["last"] <= 0 or sec - g["last"] <= BIG_GROUP_SEC) \
+                and not (sec > 0 and g["last"] > 0 and sec < g["last"]):
+            g["q"] += q; g["val"] += p * q
+            if sec > 0:
+                g["last"] = sec
+        else:
+            groups.append({"p": p, "q": q, "val": p * q, "last": sec})
     prev_p = None; prev_side = None
-    buys = {}; sells = {}
-    for _, _, p, q in tr:
-        side = _trade_side(p, prev_p, prev_side, ref_price)
-        prev_p, prev_side = p, side
-        val = p * q
-        if val < th:
+    buys = {}; sells = {}; max_group = max([g["val"] for g in groups] or [0.0])
+    for g in groups:
+        side = _trade_side(g["p"], prev_p, prev_side, ref_price)
+        prev_p, prev_side = g["p"], side
+        if g["val"] < th:
             continue
         bucket = buys if side == "buy" else sells
-        z = bucket.setdefault(round(p, 2), {"p": p, "n": 0, "q": 0.0, "hamt": 0.0})
-        z["n"] += 1; z["q"] += q; z["hamt"] += val / HAMT
+        z = bucket.setdefault(round(g["p"], 2), {"p": g["p"], "n": 0, "q": 0.0, "hamt": 0.0})
+        z["n"] += 1; z["q"] += g["q"]; z["hamt"] += g["val"] / HAMT
 
     def pack(d):
         lv = sorted(d.values(), key=lambda z: -z["hamt"])
@@ -1481,7 +1506,10 @@ def big_done_from_trades(trades, ref_price=0.0):
     bl, bn, bh = pack(buys)
     sl, sn, sh = pack(sells)
     return {"buy_levels": bl, "buy_n": bn, "buy_hamt": bh,
-            "sell_levels": sl, "sell_n": sn, "sell_hamt": sh}
+            "sell_levels": sl, "sell_n": sn, "sell_hamt": sh,
+            "rows_n": rows_n, "raw_n": len(tr),
+            "max_single_hamt": round(max_single / HAMT, 4),
+            "max_group_hamt": round(max_group / HAMT, 4)}
 
 
 def demo_big_done(items):
@@ -1558,6 +1586,7 @@ def big_done_loop():
                     ref = num(d.get("yest")) or num(d.get("price"))
                     r = big_done_from_trades(tr, ref)
                     r["ts"] = time.time()
+                    r["sym"] = str(d.get("sym") or "")
                     return code, r
                 except Exception:
                     return None
@@ -1574,8 +1603,21 @@ def big_done_loop():
                     pass
             with BIG_DONE["lock"]:
                 snap = dict(BIG_DONE["items"])
+            diag = {"ts": now_tehran().strftime("%H:%M:%S"), "cand": len(cand), "ok": 0, "rows": 0,
+                    "max_single_hamt": 0.0, "max_single_sym": "",
+                    "max_group_hamt": 0.0, "max_group_sym": "", "th_hamt": BIG_ORDER_HAMT}
+            for _cd, _r in snap.items():
+                _sy = str(_r.get("sym") or ((day.get(_cd) or {}).get("sym") or ""))
+                if (_r.get("raw_n") or 0) > 0:
+                    diag["ok"] += 1
+                diag["rows"] += int(_r.get("rows_n") or 0)
+                if num(_r.get("max_single_hamt")) > diag["max_single_hamt"]:
+                    diag["max_single_hamt"] = num(_r.get("max_single_hamt")); diag["max_single_sym"] = _sy
+                if num(_r.get("max_group_hamt")) > diag["max_group_hamt"]:
+                    diag["max_group_hamt"] = num(_r.get("max_group_hamt")); diag["max_group_sym"] = _sy
             with LOCK:
                 STATE["big_done"] = snap
+                STATE["big_diag"] = diag
                 if todo:
                     STATE["big_done_ts"] = now_tehran().strftime("%H:%M:%S")
             time.sleep(15 if market_hours() else 90)
@@ -2529,6 +2571,10 @@ def monitor_loop():
                 rows = parse_watch(items, ct)
                 with LOCK:
                     STATE["big_done"] = demo_big_done(items)
+                    STATE["big_diag"] = {"ts": now_tehran().strftime("%H:%M:%S"), "cand": len(items),
+                                         "ok": len(STATE["big_done"]), "rows": len(items) * 12,
+                                         "max_single_hamt": 0.002, "max_single_sym": "خودرو",
+                                         "max_group_hamt": 0.009, "max_group_sym": "فنرسا", "th_hamt": BIG_ORDER_HAMT}
                 process_snapshot(rows, ct)
                 with DEMO_LOCK:
                     bl = list(DEMO_STATE["blocks"][-6:])

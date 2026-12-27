@@ -227,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-        <span id="verBadge" class="pill">نسخه ۲۵</span>
+        <span id="verBadge" class="pill">نسخه ۲۶</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -245,7 +245,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
           <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button>
         </div>
       </div>
-      <p class="hint">از فهرست معاملات امروز TSETMC؛ فقط معاملاتی که ارزش هر رکوردشان دست‌کم ۳ میلیارد تومان است. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها همان قیمت‌های انجام معامله است (TSETMC معاملات هم‌قیمت را تجمیع می‌کند). TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. این بخش جداست از ورود/خروج پول حقیقی.</p>
+      <p class="hint">از فهرست معاملات انجام‌شدهٔ امروز TSETMC. معاملات پشت‌سرهم هم‌قیمت (با فاصلهٔ حداکثر ۲ دقیقه) یک معامله حساب می‌شوند؛ اگر ارزش مجموعشان دست‌کم ۳ میلیارد تومان باشد، «معاملهٔ بزرگ» است. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها قیمت انجام معامله است. TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. این بخش جداست از ورود/خروج پول حقیقی.</p>
       <div id="bigBody"></div>
     </div>
     <div class="card">
@@ -411,7 +411,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "25";
+const PAGE_VER = "26";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -767,11 +767,20 @@ function renderLive() {
   }
   // پول هوشمند — معاملات انجام‌شدهٔ امروز با ارزش رکورد دست‌کم ۳ میلیارد تومان
   const bg = bigMode === "in" ? (live.big_in || []) : (live.big_out || []);
+  const dg = live.big_diag || {};
+  let dgTxt = "";
+  if (dg.ts) {
+    const parts = [];
+    if (dg.cand !== undefined) parts.push("نمادهایی که فهرست معاملاتشان رسید: " + faNum(dg.ok || 0) + " از " + faNum(dg.cand || 0));
+    if (dg.max_group_hamt !== undefined) parts.push("بزرگ‌ترین معاملهٔ هم‌قیمت امروز: " + faNum((dg.max_group_hamt || 0) * 1000, 1) + " میلیارد تومان" + (dg.max_group_sym ? " (" + esc(dg.max_group_sym) + ")" : ""));
+    if (dg.max_single_hamt !== undefined) parts.push("بزرگ‌ترین معاملهٔ تکی: " + faNum((dg.max_single_hamt || 0) * 1000, 1) + " میلیارد تومان" + (dg.max_single_sym ? " (" + esc(dg.max_single_sym) + ")" : ""));
+    if (parts.length) dgTxt = "<div class='hint' style='margin-top:8px'>" + parts.join("<br>") + "<br>آخرین بررسی: " + esc(dg.ts || "") + "</div>";
+  }
   if (!bg.length) {
     const done = (live.counts || {}).big_done;
     $("#bigBody").innerHTML = emptyBox(done
-      ? (bigMode === "in" ? "امروز (تا این لحظه) معاملهٔ خرید بالای ۳ میلیارد تومانی انجام نشده." : "امروز (تا این لحظه) معاملهٔ فروش بالای ۳ میلیارد تومانی انجام نشده.")
-      : "فهرست معاملات امروز TSETMC هنوز نرسیده یا در دسترس نیست؛ تا رسیدن آن عددی ساخته نمی‌شود.");
+      ? (bigMode === "in" ? "امروز (تا این لحظه) معاملهٔ خرید بالای ۳ میلیارد تومانی انجام نشده." : "امروز (تا این لحظه) معاملهٔ فروش بالای ۳ میلیارد تومانی انجام نشده.") + dgTxt
+      : "فهرست معاملات امروز TSETMC هنوز نرسیده یا در دسترس نیست؛ تا رسیدن آن عددی ساخته نمی‌شود." + dgTxt);
   } else {
     $("#bigBody").innerHTML = bigTable(bg.slice(0, 25), bigMode);
   }
