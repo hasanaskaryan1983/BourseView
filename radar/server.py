@@ -44,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "19"
+APP_VER = "20"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -202,6 +202,12 @@ def is_dup_symbol(sym):
     return bool(re.search(r"[0-9۰-۹]$", str(sym or "").strip()))
 
 
+def bad_symbol(sym):
+    """نماد تکراری (پسوند عددی مثل قزوین3/سخوز3) یا حق‌تقدم (پسوند ح) — در هیچ بخشی نمایش داده نمی‌شود."""
+    s = str(sym or "").strip()
+    return is_dup_symbol(s) or s.endswith("ح")
+
+
 def is_stock(it):
     """فقط سهم عادی (بورس/فرابورس/نوآفرین/بازار پایه)؛ صندوق/آتی/اختیار/حق تقدم و
     نسخه‌های تکراری جبرانی/بلوکی/آد-لات کنار گذاشته می‌شود."""
@@ -283,6 +289,32 @@ def init_db():
         with db() as con:
             r = con.execute("SELECT COALESCE(MAX(id),0) FROM alerts").fetchone()
             STATE["max_alert_id"] = int(r[0] or 0)
+    except Exception:
+        pass
+    purge_dup_data()
+
+
+def purge_dup_data():
+    """ردیف‌های ذخیره‌شدهٔ نسخه‌های تکراری (قزوین3، سخوز3، ...) و حق‌تقدم را یک بار برای همیشه از پایگاه‌داده پاک می‌کند.
+    هشدارهای بلوکی دست نمی‌خورند چون نماد بازار بلوکی خودش پسوند ۴ دارد."""
+    try:
+        bad_codes = set()
+        with db() as con:
+            for t in ("hist", "cthist"):
+                for code, sym in con.execute(f"SELECT code,sym FROM {t}").fetchall():
+                    if bad_symbol(sym):
+                        con.execute(f"DELETE FROM {t} WHERE code=?", (code,))
+                        bad_codes.add(code)
+            for (sym,) in con.execute("SELECT DISTINCT sym FROM signals").fetchall():
+                if bad_symbol(sym):
+                    con.execute("DELETE FROM signals WHERE sym=?", (sym,))
+            for (sym,) in con.execute("SELECT DISTINCT sym FROM alerts").fetchall():
+                if bad_symbol(sym):
+                    con.execute("DELETE FROM alerts WHERE sym=? AND kind<>'block'", (sym,))
+            for code in bad_codes:
+                con.execute("DELETE FROM adjust WHERE code=?", (code,))
+                con.execute("DELETE FROM livehist WHERE code=?", (code,))
+                con.execute("DELETE FROM day WHERE code=?", (code,))
     except Exception:
         pass
 
@@ -1526,6 +1558,8 @@ def UNIVERSE_SAVE(univ):
 def load_universe():
     u = kv_get("universe", []) or []
     for c, s, n in u:
+        if bad_symbol(s):
+            continue
         UNIVERSE[c] = (s, n)
 
 
@@ -2117,19 +2151,28 @@ def _load_rows_all():
     hist, names, ct, ctnames, adj = {}, {}, {}, {}, {}
     try:
         with db() as con:
+            bad_codes = set()
             for code, sym, name, rows in con.execute("SELECT code,sym,name,rows FROM hist"):
+                if bad_symbol(sym):
+                    bad_codes.add(code)
+                    continue
                 try:
                     hist[code] = json.loads(rows)
                 except Exception:
                     hist[code] = []
                 names[code] = (sym, name)
             for code, sym, name, rows in con.execute("SELECT code,sym,name,rows FROM cthist"):
+                if bad_symbol(sym):
+                    bad_codes.add(code)
+                    continue
                 try:
                     ct[code] = json.loads(rows)
                 except Exception:
                     ct[code] = []
                 ctnames[code] = (sym, name)
             for code, ev in con.execute("SELECT code,events FROM adjust"):
+                if code in bad_codes:
+                    continue
                 try:
                     adj[code] = json.loads(ev)
                 except Exception:
@@ -2196,6 +2239,8 @@ def merged_series():
         day = dict(STATE.get("day") or {})
     for code, d in day.items():
         if not isinstance(d, dict):
+            continue
+        if bad_symbol(d.get("sym")):
             continue
         de = int(num(d.get("dEven")))
         if de <= 19000000:
@@ -3056,6 +3101,8 @@ def symbol_detail(code):
     crows = cth.get(code) or []
     if not rows and code not in names:
         return None
+    if bad_symbol((names.get(code) or ("", ""))[0]):
+        return None
     with LOCK:
         d = (STATE.get("day") or {}).get(code) or {}
     sym, name = names.get(code, (d.get("sym", ""), d.get("name", "")))
@@ -3140,6 +3187,8 @@ def alerts_from_db(limit=200):
                 dd = {}
             if kind == "block" and not is_stock_symbol(sym, name):
                 continue  # هشدار بلوکی صندوق/اوراق نمایش داده نمی‌شود
+            if kind != "block" and bad_symbol(sym):
+                continue  # نسخهٔ تکراری (قزوین3، سخوز3، ...) نمایش داده نمی‌شود
             out.append({"id": aid, "ts": ts,
                         "time": datetime.fromtimestamp(ts, TZ_TEHRAN).strftime("%H:%M:%S"),
                         "day": de, "kind": kind, "sym": sym, "name": name, "code": code,
@@ -3182,6 +3231,8 @@ def compute_board():
                 day = max(all_days)
             for kind, sym, name, code, ts, data in con.execute(
                     "SELECT kind,sym,name,code,ts,data FROM alerts WHERE day=? AND kind IN ('volume','sell_collect','smart_in','smart_out')", (day,)):
+                if bad_symbol(sym):
+                    continue
                 try:
                     dd = json.loads(data) if data else {}
                 except Exception:
@@ -3189,6 +3240,8 @@ def compute_board():
                 alerts_src.append({"ts": ts, "day": day, "kind": kind, "sym": sym, "name": name, "code": code, "msg": "", "data": dd})
             for kind, code, sym, name, ts, data in con.execute(
                     "SELECT kind,code,sym,name,ts,data FROM signals WHERE day=?", (day,)):
+                if bad_symbol(sym):
+                    continue
                 try:
                     dd = json.loads(data) if data else {}
                 except Exception:
