@@ -44,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "18"
+APP_VER = "19"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -192,10 +192,25 @@ def num(x, default=0.0):
         return default
 
 
+DUP_MARKETS = ("G3", "B1", "B2", "O1", "1O")  # معاملات جبرانی، بلوکی، آد-لات
+
+
+def is_dup_symbol(sym):
+    """نسخهٔ تکراری همان سهم در بازار جبرانی/بلوکی/آد-لات (مثل قزوین3، سخوز3، سخوز4).
+    این ابزارها همان ISIN شرکت اصلی را دارند ولی تاریخچه و قیمت جدا و کم‌رمق دارند؛
+    اگر در تحلیل بیایند، RSI اشتباه به نام سهم اصلی ثبت می‌شود."""
+    return bool(re.search(r"[0-9۰-۹]$", str(sym or "").strip()))
+
+
 def is_stock(it):
-    """فقط سهم عادی (بورس/فرابورس/نوآفرین/بازار پایه)؛ صندوق/آتی/اختیار/حق تقدم کنار گذاشته می‌شود."""
+    """فقط سهم عادی (بورس/فرابورس/نوآفرین/بازار پایه)؛ صندوق/آتی/اختیار/حق تقدم و
+    نسخه‌های تکراری جبرانی/بلوکی/آد-لات کنار گذاشته می‌شود."""
     # کدهای yVal سهم عادی: ۳۰۰ = سهم بورس، ۳۰۳ = سهم فرابورس، ۳۰۹ = سهم بازار پایه، ۳۱۳ = شرکت‌های کوچک و متوسط
     yv = int(num(it.get("yVal") or it.get("yval")))
+    sym = str(it.get("lva") or it.get("lVal18AFC") or "").strip()
+    cg = str(it.get("cGrValCot") or it.get("cgrValCot") or it.get("cgrvalcot") or "").strip().upper()
+    if cg in DUP_MARKETS or is_dup_symbol(sym):
+        return False
     if yv in (300, 303, 309, 313):
         return True
     if yv in (301, 302, 304, 306, 307, 311, 312, 316, 317, 318, 319, 320, 321, 322, 323):
@@ -205,7 +220,6 @@ def is_stock(it):
         return True
     if isin:
         return False
-    sym = str(it.get("lva") or it.get("lVal18AFC") or "").strip()
     return bool(sym) and len(sym) <= 8 and not any(c.isdigit() for c in sym) and not sym.endswith("ح")
 
 
@@ -435,6 +449,7 @@ def _norm_cdn_item(it):
         "lva": _pick_str(it, "lva", "l18", "lVal18AFC", "lVal18"),
         "lvc": _pick_str(it, "lvc", "l30", "lVal30"),
         "yVal": _pick_int(it, "yVal", "yval"),
+        "cGrValCot": _pick_str(it, "cGrValCot", "cgrValCot", "cgrvalcot"),
         "pdv": _pick_num(it, "pdv", "pDrCotVal"),
         "pcl": _pick_num(it, "pcl", "pClosing"),
         "py": _pick_num(it, "py", "priceYesterday"),
@@ -709,7 +724,8 @@ def fetch_watch_old(with_prices=False):
                     continue
                 item = {"insCode": code, "insID": (d.get("isin") or "").strip(),
                         "lva": sym, "lvc": (d.get("l30") or sym).strip(),
-                        "yVal": _pick_int(d, "yval"), "dEven": 0,
+                        "yVal": _pick_int(d, "yval"),
+                        "cGrValCot": str(d.get("cgrvalcot") or "").strip(), "dEven": 0,
                         "hEven": _pick_int(d, "heven"), "blDs": []}
                 if with_prices:
                     # ستون‌های قدیمی: pmin/pmax کف و سقف معامله‌شده، tmin/tmax دامنهٔ مجاز
@@ -2947,6 +2963,9 @@ def _indicators_compute():
         if len(bars) < 20:
             continue
         sym, name = names.get(code, (code, code))
+        # نسخه‌های تکراری (جبرانی/بلوکی/آد-لات) که از قبل در پایگاه‌داده تاریخچه مانده‌اند در تحلیل نیایند
+        if is_dup_symbol(sym) or str(sym or "").strip().endswith("ح"):
+            continue
         price = bars[-1][1]
         chg = round((bars[-1][1] / bars[-2][1] - 1) * 100, 2) if (len(bars) >= 2 and bars[-2][1] > 0) else None
         rec = ind_record(bars, price)
