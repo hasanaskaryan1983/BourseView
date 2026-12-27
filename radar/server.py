@@ -44,7 +44,7 @@ DEMO = False
 DB_PATH = DATA / "radar.db"
 DIAG_PATH = DATA / "diag.txt"
 SERVER_LOG = DATA / "server.log"
-APP_VER = "21"
+APP_VER = "22"
 LIVE_KEYS = ("status", "last_update", "market_open", "stocks", "counts",
              "sell_queues", "buy_queues", "smart_in", "smart_out", "volume",
              "blocks", "block_status", "source")
@@ -65,9 +65,18 @@ WATCH_Q_ALL = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTrade
 WATCH_Q_STOCK = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
                  "&withBestLimits=true&hEven=0&RefID=0&paperTypes%5B0%5D=1")
 # فهرست کامل و سبک (بدون بهترین خرید/فروش) برای دریافت نام همهٔ نمادها
-# فهرست کامل سهام برای تاریخچه — همان فیلتر سهم دیده‌بان زنده (شامل نمادهای بسته/متوقف)
+# فهرست کامل سهام برای تاریخچه — همهٔ نوع‌های کاغذ مثل دیده‌بان زنده (بورس، فرابورس، پایه)
 WATCH_Q_LIST = ("/ClosingPrice/GetMarketWatch?market=0&industrialGroup=&showTraded=false"
-                "&withBestLimits=false&hEven=0&RefID=0&paperTypes%5B0%5D=1")
+                "&withBestLimits=false&hEven=0&RefID=0" +
+                "".join(f"&paperTypes%5B{i}%5D={i + 1}" for i in range(9)))
+# فهرست کامل نمادهای TSETMC (شامل سهم‌های بسته/متوقف) و فهرست تعلیق‌شده‌ها
+TSE_INSTR_URLS = [
+    "https://service.tsetmc.com/tsev2/data/TseClient2.aspx?t=Instrument&a=0",
+    "http://service.tsetmc.com/tsev2/data/TseClient2.aspx?t=Instrument&a=0",
+]
+SUP_URLS = [CDN + "/Supervision/GetSupervisionListBySourceID/1/3",
+            CDN + "/Supervision/GetSupervisionListBySourceID/2/3"]
+STOCK_VALID_DAYS = 365   # نمادی که بیش از یک سال معامله/قیمت ندارد، حذف‌شده حساب می‌شود
 OLD_WATCH_URLS = [
     "https://old.tsetmc.com/tsev2/data/MarketWatchPlus.aspx?h=0",
     "http://old.tsetmc.com/tsev2/data/MarketWatchPlus.aspx?h=0",
@@ -143,9 +152,12 @@ COOL = {}           # (code, kind) -> ts
 VOL_ALERTED = set() # (day_even, code)
 FLOW_ALERTED_DAY = set()
 UNIVERSE = {}       # code -> (sym, name)
-PREP_VER = "v6"      # نسخهٔ کش آماده‌سازی تاریخچه؛ با فهرست تازهٔ سهم‌ها دوباره اجرا می‌شود (فقط نمادهای تازه گرفته می‌شوند)
+PREP_VER = "v7"      # نسخهٔ کش آماده‌سازی تاریخچه؛ با فهرست تازهٔ سهم‌ها دوباره اجرا می‌شود (فقط نمادهای تازه گرفته می‌شوند)
 HIST_VER = "v5"      # نسخهٔ خود تاریخچه؛ تغییرش همهٔ تاریخچه‌ها را از TSETMC دوباره می‌خواند
 STOCK_ISIN_PREFIXES = ("IRO1", "IRO3", "IRO5", "IRO7")  # بورس، فرابورس، نوآفرین، بازار پایه
+ALL_STOCKS = {"day": "", "ts": 0.0, "src": "", "items": {}}  # code -> [sym, name, last_price, last_deven]
+ALL_STOCKS_LOCK = threading.Lock()
+ALL_STOCKS_BUSY = [False]
 PREP = {"status": "idle", "done": 0, "total": 0, "ok_hist": 0, "ok_ct": 0, "ok_adj": 0,
         "day": "", "msg": "", "started": None, "finished": None}
 PREP_RUNNING = [False]
@@ -739,6 +751,188 @@ def fetch_watch_list(timeout=25, retries=2):
     d = get_json(CDN + WATCH_Q_LIST, timeout=timeout, retries=retries)
     raw = d.get("marketwatch") or d.get("marketWatch") or []
     return [_norm_cdn_item(it) for it in raw if isinstance(it, dict)]
+
+
+def parse_tse_instruments(txt):
+    """پارس فهرست رسمی نمادهای TSETMC (TseClient2 t=Instrument). هر ردیف ۱۸ تا ۱۹ ستون:
+    InsCode, InstrumentID, LatinSymbol, LatinName, CompanyCode, Symbol, Name, CIsin, DEven, Flow,
+    LSoc30, CGdSVal, CGrValCot, YMarNSC, CComVal, CSecVal, CSoSecVal, YVal, [SymbolOriginal].
+    خروجی: [(code, sym, name, deven)] فقط برای سهم‌های عادی."""
+    out = []
+    seen = set()
+    for row in re.split(r"[;\r\n]+", txt or ""):
+        f = [x.strip() for x in row.split(",")]
+        if len(f) < 18:
+            continue
+        code, sym, name = f[0], f[5], f[6]
+        if not code or not sym or not code.isdigit() or code in seen:
+            continue
+        it = {"yVal": f[17], "lva": sym, "cGrValCot": f[12], "insID": f[7], "lvc": name}
+        if not is_stock(it) or bad_symbol(sym):
+            continue
+        seen.add(code)
+        deven = int(num(f[8]))
+        out.append((code, sym, name or sym, deven if deven > 19000000 else 0))
+    return out
+
+
+def fetch_tse_instruments():
+    """فهرست همهٔ سهم‌های پذیرفته‌شده (فعال و بسته/متوقف) از سرویس قدیمی TSETMC."""
+    for u in TSE_INSTR_URLS:
+        try:
+            rows = parse_tse_instruments(get_text(u, timeout=25, retries=0))
+            if len(rows) >= 200:
+                return rows
+        except Exception:
+            continue
+    return []
+
+
+def fetch_suspended():
+    """نمادهای تعلیق‌شدهٔ بورس و فرابورس (Supervision listType=3) — این‌ها در دیده‌بان زنده نیستند."""
+    out = {}
+    for u in SUP_URLS:
+        try:
+            d = get_json(u, timeout=12, retries=0)
+        except Exception:
+            continue
+        rows = d.get("supervision") if isinstance(d, dict) else d
+        for r in rows or []:
+            if not isinstance(r, dict):
+                continue
+            ins = r.get("instrument") or {}
+            code = str(r.get("insCode") or ins.get("insCode") or "").strip()
+            sym = str(ins.get("lVal18AFC") or "").strip()
+            name = str(ins.get("lVal30") or sym).strip()
+            if not code or not sym or bad_symbol(sym):
+                continue
+            out[code] = (sym, name)
+    return out
+
+
+def load_all_stocks():
+    """فهرست ذخیره‌شدهٔ همهٔ سهم‌ها را از پایگاه‌داده به حافظه می‌آورد."""
+    d = kv_get("allstocks", {}) or {}
+    items = {}
+    for row in d.get("items") or []:
+        try:
+            code, sym, name = str(row[0]), str(row[1]), str(row[2] or row[1])
+            if not code or not sym or bad_symbol(sym):
+                continue
+            items[code] = [sym, name, num(row[3]), int(num(row[4]))]
+        except Exception:
+            continue
+    with ALL_STOCKS_LOCK:
+        ALL_STOCKS.update({"day": d.get("day") or "", "ts": num(d.get("ts")),
+                           "src": d.get("src") or "", "items": items})
+
+
+def refresh_all_stocks(force=False):
+    """فهرست یکجای همهٔ سهم‌ها (فعال + بسته/متوقف) را روزی یک بار می‌سازد و نگه می‌دارد.
+    منبع ۱: فهرست رسمی نمادهای TSETMC (شامل متوقف‌ها). منبع ۲: نمادهای تعلیق‌شده. منبع ۳: تاریخچهٔ خود اپ.
+    قیمت آخرین روز هم از تاریخچهٔ ذخیره‌شده خوانده می‌شود."""
+    if DEMO or ALL_STOCKS_BUSY[0]:
+        return
+    today = day_str()
+    if not force:
+        with ALL_STOCKS_LOCK:
+            if ALL_STOCKS.get("day") == today and ALL_STOCKS.get("items"):
+                return
+    ALL_STOCKS_BUSY[0] = True
+    try:
+        cutoff = int((now_tehran() - timedelta(days=STOCK_VALID_DAYS)).strftime("%Y%m%d"))
+        items = {}
+        src = ""
+        raw = fetch_tse_instruments()
+        if raw:
+            for code, sym, name, deven in raw:
+                if deven and deven < cutoff:
+                    continue  # نماد قدیمی/حذف‌شده
+                items[code] = [sym, name, 0.0, deven]
+            src = "فهرست نمادها"
+        sup = fetch_suspended()
+        for code, (sym, name) in sup.items():
+            if code not in items:
+                items[code] = [sym, name, 0.0, 0]
+        if sup:
+            src = (src + " + تعلیق‌شده‌ها") if src else "تعلیق‌شده‌ها"
+        # نمادهای شناخته‌شده در تاریخچهٔ اپ (اگر فهرست رسمی نیامد یا نمادی جا افتاد)
+        try:
+            with db() as con:
+                for code, sym, name, rows in con.execute("SELECT code,sym,name,rows FROM hist"):
+                    if bad_symbol(sym):
+                        continue
+                    try:
+                        rr = json.loads(rows or "[]")
+                    except Exception:
+                        rr = []
+                    if not rr:
+                        continue
+                    last = rr[-1]
+                    ld = int(num(last[0]))
+                    if ld < cutoff:
+                        continue
+                    it = items.get(code)
+                    if it is None:
+                        items[code] = [sym, name or sym, num(last[1]), ld]
+                    elif it[2] <= 0:
+                        it[2] = num(last[1])
+        except Exception:
+            pass
+        if not items:
+            return
+        with ALL_STOCKS_LOCK:
+            ALL_STOCKS.update({"day": today, "ts": time.time(), "src": src or "—", "items": items})
+        kv_set("allstocks", {"day": today, "ts": time.time(), "src": src or "—",
+                             "items": [[c] + v for c, v in items.items()]})
+    except Exception:
+        pass
+    finally:
+        ALL_STOCKS_BUSY[0] = False
+
+
+def ensure_all_stocks_async():
+    """اگر فهرست همهٔ سهم‌ها برای امروز آماده نیست، در پس‌زمینه بسازش (حداکثر هر ۵ دقیقه یک تلاش)."""
+    if DEMO or ALL_STOCKS_BUSY[0]:
+        return
+    with ALL_STOCKS_LOCK:
+        if ALL_STOCKS.get("day") == day_str() and ALL_STOCKS.get("items"):
+            return
+        if time.time() - num(ALL_STOCKS.get("ts")) < 300:
+            return
+        ALL_STOCKS["ts"] = time.time()
+    threading.Thread(target=refresh_all_stocks, args=(False,), daemon=True).start()
+
+
+def add_closed_rows(rows, td=None):
+    """سهم‌های بسته (مجمع/توقف ناظر/تعلیق) که در دیده‌بان امروز نیستند را به ردیف‌های زنده اضافه می‌کند
+    تا در «سهم رصدشده» و فهرست سهم‌ها با برچسب «بسته» و آخرین قیمت بیایند؛ صف/پول/حجم/هشدار برایشان ساخته نمی‌شود."""
+    if not rows:
+        return rows
+    with ALL_STOCKS_LOCK:
+        items = dict(ALL_STOCKS.get("items") or {})
+    if not items:
+        return rows
+    have = {r.get("code") for r in rows}
+    td = int(td or current_trade_day() or last_market_day() or 0)
+    add = []
+    for code, v in items.items():
+        if code in have:
+            continue
+        sym, name, last_price = v[0], v[1], num(v[2])
+        if not sym or bad_symbol(sym):
+            continue
+        add.append({
+            "code": code, "sym": sym, "name": name or sym,
+            "last": 0.0, "close": 0.0, "yest": last_price, "pmax": 0.0, "pmin": 0.0,
+            "high": 0.0, "low": 0.0, "trades": 0.0, "d": None, "dc": None, "closed": True,
+            "vol": 0.0, "val": 0.0, "dEven": td, "hEven": 0,
+            "bid_p": 0.0, "bid_q": 0.0, "ask_p": 0.0, "ask_q": 0.0,
+            "has_book": False, "queue": None, "qvol": 0.0, "qprice": 0.0,
+            "bi_v": 0.0, "si_v": 0.0, "bn_v": 0.0, "sn_v": 0.0,
+            "net_i_vol": 0.0, "net_i_val": 0.0, "net_i_hamt": 0.0, "ratio_i": None, "ct": False,
+        })
+    return rows + add if add else rows
 
 
 def fetch_watch_old(with_prices=False):
@@ -1422,6 +1616,10 @@ def prefetch_worker(force=False):
             except Exception as e:
                 fetch_err = fetch_err or type(e).__name__
         if not univ:
+            with ALL_STOCKS_LOCK:
+                univ = [(c, v[0], v[1]) for c, v in (ALL_STOCKS.get("items") or {}).items()
+                        if not bad_symbol(v[0])]
+        if not univ:
             univ = [(c, s, n) for c, (s, n) in UNIVERSE.items()]
         if not univ:
             with LOCK:
@@ -2079,6 +2277,7 @@ def monitor_loop():
         try:
             if not SETTINGS_LOADED[0]:
                 load_cfg()
+            ensure_all_stocks_async()
             de = day_even()
             market = market_hours()
             if DEMO:
@@ -2121,6 +2320,7 @@ def monitor_loop():
                             src = "CDN+قدیمی" if items else "قدیمی"
                 except Exception:
                     pass
+            rows = add_closed_rows(rows, td)
             if market and rows:
                 try:
                     fill_missing_books(rows)
@@ -3556,8 +3756,22 @@ def run_diag():
             parts.append(f"{nm} [{d.get('sym')}]: حجم {num(d.get('vol')) / 1e6:.1f} م، میانگین {((av or 0) / 1e6):.1f} م، نسبت {((num(d.get('vol')) / av) if av else 0):.1f}، حقیقی/حقوقی {'دارد' if d.get('ct') else 'ندارد'}، خالص {num(d.get('net_i_hamt')):.2f} همت، قیمت {num(d.get('price')):,.0f}")
         return (len(rows), " | ".join(parts)) if rows else (0, "داده زنده هنوز نرسیده")
 
+    def closed_diag():
+        rows = add_closed_rows(parse_watch(fetch_watch()))
+        cl = [r for r in rows if r.get("closed")]
+        with ALL_STOCKS_LOCK:
+            n_all = len(ALL_STOCKS.get("items") or {})
+            src_all = ALL_STOCKS.get("src") or "—"
+        head = f"کل سهم‌ها {n_all} (منبع: {src_all})؛ امروز رصدشده {len(rows)}؛ بسته {len(cl)}"
+        if cl:
+            head += "؛ نمونه: " + "، ".join(f"{r['sym']} ({num(r.get('yest')):,.0f})" for r in cl[:5])
+        return (len(cl), head)
+
     tests = [
         ("تاریخچهٔ ذخیره‌شده و میانگین ۳۰ روزه", avg_diag),
+        ("فهرست کامل سهام (TseClient2)", lambda: (lambda rows: (len(rows), f"{len(rows)} سهم؛ {sum(1 for r in rows if r[3] >= int((now_tehran() - timedelta(days=STOCK_VALID_DAYS)).strftime('%Y%m%d')))} سهم با معامله در یک سال اخیر"))(fetch_tse_instruments())),
+        ("نمادهای تعلیق‌شده (Supervision)", lambda: (lambda d: (len(d), f"{len(d)} نماد" + ((": " + "، ".join(v[0] for v in list(d.values())[:8])) if d else "")))(fetch_suspended())),
+        ("سهم‌های بسته در فهرست زنده", closed_diag),
         ("پوشش کل بازار و نمادهای نمونه", coverage_diag),
         ("جست‌وجوی خام دیده‌بان (چرا سهم حذف شد)", raw_diag),
         ("سامان/امین/زشک/وطوبی در داده زنده", sample_diag),
@@ -3744,6 +3958,7 @@ def main():
     init_db()
     load_cfg()
     load_universe()
+    load_all_stocks()
     if DEMO:
         demo_init()
     else:
