@@ -227,7 +227,7 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <span id="updBadge" class="pill">آخرین به‌روزرسانی: —</span>
   <span id="prepBadge" class="pill">تاریخچه: —</span>
   <span id="connBadge" class="pill hidden warn"></span>
-        <span id="verBadge" class="pill">نسخه ۲۷</span>
+        <span id="verBadge" class="pill">نسخه ۲۸</span>
 </div>
 <div id="prepStrip" class="prepstrip hidden" role="status" aria-live="polite">
   <span class="pdot"></span>
@@ -240,12 +240,17 @@ td.sym small{display:block; color:var(--dim); font-size:9.5px; max-width:110px; 
   <section id="tab-live" class="tab active">
     <div class="stats" id="statChips"></div>
     <div class="card">
-      <div class="ch"><h2>پول هوشمند (معاملات انجام‌شدهٔ بالای ۳ میلیارد تومان)</h2>
+      <div class="ch"><h2 id="bigTitle">پول هوشمند (معاملات انجام‌شدهٔ بالای ۳ میلیارد تومان)</h2>
         <div class="chips" id="bigToggle" style="margin:0">
           <button data-m="in" class="on">ورود (خرید بزرگ)</button><button data-m="out">خروج (فروش بزرگ)</button><button data-m="edge">سقف/کف (بی‌جهت)</button>
         </div>
       </div>
-      <p class="hint">از فهرست معاملات انجام‌شدهٔ امروز TSETMC. معاملات پشت‌سرهم هم‌قیمت (با فاصلهٔ حداکثر ۲ دقیقه) یک معامله حساب می‌شوند؛ اگر ارزش مجموعشان دست‌کم ۳ میلیارد تومان باشد، «معاملهٔ بزرگ» است. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها قیمت انجام معامله است. TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. معاملات بزرگ روی سقف یا کف مجاز قیمت چون قیمت در آن‌ها بالا/پایین نمی‌رود، در تب «سقف/کف (بی‌جهت)» جدا و بدون حدس جهت نشان داده می‌شوند و در ورود/خروج حساب نمی‌شوند. ستون «خالص پول حقیقی امروز» همان سهم را کنار هر ردیف نشان می‌دهد تا مقایسه ممکن باشد. این بخش جداست از ورود/خروج پول حقیقی.</p>
+      <p class="hint">از فهرست معاملات انجام‌شدهٔ امروز TSETMC. «معاملهٔ بزرگ» یعنی یک معاملهٔ تکی با ارزش دست‌کم آستانه، یا حداکثر ۵ معاملهٔ هم‌قیمت پشت‌سرهم در بازهٔ حداکثر ۲۰ ثانیه (فاصلهٔ هر دو معاملهٔ پشت‌سرهم حداکثر ۵ ثانیه) که جمعشان به آستانه برسد؛ معاملات پراکندهٔ روز با هم جمع نمی‌شوند. «تعداد» یعنی چند معاملهٔ بزرگ امروز انجام شده و قیمت‌ها قیمت انجام معامله است. TSETMC جهت خرید/فروش هر معامله را نمی‌دهد؛ پس جهت از روی حرکت قیمت نسبت به معاملهٔ قبلی تقریبی است. معاملات بزرگ روی سقف یا کف مجاز در تب «سقف/کف (بی‌جهت)» جدا و بدون حدس جهت هستند و در ورود/خروج حساب نمی‌شوند. ستون «خالص پول حقیقی امروز» همان سهم را کنار هر ردیف نشان می‌دهد. این بخش جداست از ورود/خروج پول حقیقی.</p>
+      <div class="chips" style="margin:0 0 8px; align-items:center">
+        <label for="bigMinIn" class="muted" style="font-size:12px">حداقل ارزش هر معاملهٔ بزرگ (میلیارد تومان):</label>
+        <input id="bigMinIn" type="number" step="any" min="0.1" inputmode="decimal" style="width:80px; padding:4px 6px">
+        <button id="bigMinApply">اعمال</button>
+      </div>
       <div id="bigBody"></div>
     </div>
     <div class="card">
@@ -390,6 +395,8 @@ const faHmt = (x) => {
   const n = Number(x);
   return faNum(n, (n !== 0 && Math.abs(n) < 0.1) ? 3 : 2);
 };
+const bigThB = () => { const h = Number((live && live.cfg && live.cfg.big_min_hamt) || 0.003); return h * 1000; };
+const bigThTxt = () => { const b = bigThB(); return faNum(b, Math.abs(b - Math.round(b)) > 0.001 ? 2 : 0); };
 const P_LABELS = {"1d":"روزانه","1w":"هفته","2w":"۲ هفته","3w":"۳ هفته","1m":"ماه","2m":"۲ ماهه","3m":"۳ ماهه","6m":"۶ ماهه","1y":"سالانه"};
 const P_DAYS = {"1d":1,"1w":7,"2w":14,"3w":21,"1m":30,"2m":60,"3m":90,"6m":180,"1y":365};
 const K_LABELS = {volume:"بیشترین حجم", inflow:"بیشترین ورود پول حقیقی", outflow:"بیشترین خروج پول حقیقی", gainers:"بیشترین رشد", losers:"بیشترین افت"};
@@ -411,7 +418,7 @@ const CFG_LABELS = [
   ["poll_interval","فاصلهٔ به‌روزرسانی رادار از TSETMC (ثانیه، ۲ تا ۱۵)","num"]
 ];
 let lastId = 0;
-const PAGE_VER = "27";
+const PAGE_VER = "28";
 let live = null;
 let cfg = null;
 let firstLive = true;
@@ -735,8 +742,8 @@ function renderLive() {
     card("neg", faNum(c.neg || 0), "neg", "رنج منفی", negAvg) +
     card("smart_in", faNum(c.smart_in || 0), "pos", "ورود پول حقیقی", "") +
     card("smart_out", faNum(c.smart_out || 0), "neg", "خروج پول حقیقی", "") +
-    card("big_in", faNum(c.big_in || 0), "pos", "ورود پول هوشمند", "<div class='sub'>خرید بالای ۳ میلیارد</div>") +
-    card("big_out", faNum(c.big_out || 0), "neg", "خروج پول هوشمند", "<div class='sub'>فروش بالای ۳ میلیارد</div>") +
+    card("big_in", faNum(c.big_in || 0), "pos", "ورود پول هوشمند", "<div class='sub'>خرید بالای " + bigThTxt() + " میلیارد</div>") +
+    card("big_out", faNum(c.big_out || 0), "neg", "خروج پول هوشمند", "<div class='sub'>فروش بالای " + bigThTxt() + " میلیارد</div>") +
     card("big_edge", faNum(c.big_edge || 0), "", "معاملات بزرگ سقف/کف", "<div class='sub'>بی‌جهت (خنثی)</div>") +
     card("vol", faNum(c.vol_spike || 0), "or", "جهش حجم", "") +
     card("block", faNum(blkValid.length), "gd", "معاملات بلوکی", "<div class='sub'>فقط سهام</div>");
@@ -770,7 +777,11 @@ function renderLive() {
       sm.slice(0, 25).map(r => "<tr class='row' data-code='" + esc(r.code) + "'>" + symCell(r.code, r.sym, r.name) +
         "<td>" + faPrice(r.price) + "<small class='" + clsPct(r.d) + "'>" + faPct(r.d) + "</small></td><td><b class='" + (r.net_hamt >= 0 ? "pos" : "neg") + "'>" + faNum(r.net_hamt, 2) + "</b><small class='" + clsPct(r.delta_hamt) + "'>" + (r.delta_hamt === null || r.delta_hamt === undefined ? "—" : faNum(r.delta_hamt, 2)) + "</small></td><td>" + (r.ratio === null || r.ratio === undefined ? "—" : faNum(r.ratio * 100, 1) + "٪") + "</td></tr>"));
   }
-  // پول هوشمند — معاملات انجام‌شدهٔ امروز با ارزش رکورد دست‌کم ۳ میلیارد تومان
+  // پول هوشمند — معاملات انجام‌شدهٔ امروز با ارزش هر معامله دست‌کم آستانه (پیش‌فرض ۳ میلیارد تومان، قابل تغییر)
+  const bt = $("#bigTitle");
+  if (bt) bt.textContent = "پول هوشمند (معاملات انجام‌شدهٔ بالای " + bigThTxt() + " میلیارد تومان)";
+  const bmi = $("#bigMinIn");
+  if (bmi && document.activeElement !== bmi) bmi.value = String(Number(bigThB().toFixed(3)));
   const bg = bigMode === "edge" ? (live.big_edge || []) : (bigMode === "in" ? (live.big_in || []) : (live.big_out || []));
   const dg = live.big_diag || {};
   let dgTxt = "";
@@ -784,7 +795,7 @@ function renderLive() {
   if (!bg.length) {
     const done = (live.counts || {}).big_done;
     $("#bigBody").innerHTML = emptyBox(done
-      ? (bigMode === "edge" ? "امروز (تا این لحظه) معاملهٔ بزرگ بالای ۳ میلیارد تومانی روی سقف یا کف مجاز انجام نشده." : bigMode === "in" ? "امروز (تا این لحظه) معاملهٔ خرید بالای ۳ میلیارد تومانی انجام نشده." : "امروز (تا این لحظه) معاملهٔ فروش بالای ۳ میلیارد تومانی انجام نشده.") + dgTxt
+      ? (bigMode === "edge" ? "امروز (تا این لحظه) معاملهٔ بزرگ بالای " + bigThTxt() + " میلیارد تومانی روی سقف یا کف مجاز انجام نشده." : bigMode === "in" ? "امروز (تا این لحظه) معاملهٔ خرید بالای " + bigThTxt() + " میلیارد تومانی انجام نشده." : "امروز (تا این لحظه) معاملهٔ فروش بالای " + bigThTxt() + " میلیارد تومانی انجام نشده.") + dgTxt
       : "فهرست معاملات امروز TSETMC هنوز نرسیده یا در دسترس نیست؛ تا رسیدن آن عددی ساخته نمی‌شود." + dgTxt);
   } else {
     $("#bigBody").innerHTML = bigTable(bg.slice(0, 25), bigMode);
@@ -828,7 +839,29 @@ document.addEventListener("click", (e) => {
   if (sm) { smartMode = sm.dataset.m; $$("#smartToggle button").forEach(b => b.classList.toggle("on", b === sm)); renderLive(); return; }
   const bg = e.target.closest("#bigToggle button");
   if (bg) { bigMode = bg.dataset.m; $$("#bigToggle button").forEach(b => b.classList.toggle("on", b === bg)); renderLive(); return; }
+  if (e.target.closest("#bigMinApply")) { applyBigMin(); return; }
 });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target && e.target.id === "bigMinIn") { e.preventDefault(); applyBigMin(); }
+});
+async function applyBigMin() {
+  const el = $("#bigMinIn");
+  if (!el) return;
+  const v = Number(String(el.value || "").trim());
+  if (!isFinite(v) || v <= 0) { showSimpleToast("عدد آستانه درست نیست", "red"); return; }
+  const base = Object.assign({}, (live && live.cfg) || cfg || {});
+  base.big_min_hamt = v / 1000;
+  try {
+    const r = await fetch("/api/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(base)});
+    const j = await r.json();
+    if (j && j.ok) {
+      cfg = j.cfg;
+      if (live) live.cfg = j.cfg;
+      showSimpleToast("آستانه روی " + bigThTxt() + " میلیارد تومان تنظیم شد", "green");
+      renderLive();
+    } else showSimpleToast("خطا در ذخیرهٔ آستانه", "red");
+  } catch (e) { showSimpleToast("خطا در ذخیرهٔ آستانه: " + e.message, "red"); }
+}
 function renderHeader() {
   if (!live) return;
   const mb = $("#mktBadge");
