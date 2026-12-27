@@ -33,9 +33,9 @@ cd ~/BourseView/radar && python3 server.py
 
 ### لوگوها
 در `radar/icons/` چهار طرح لوگو هست (فایل‌های ۵۱۲×۵۱۲ برای دیدن):
-- `logo-radar.png` — رادار + خط روند (این یکی به‌عنوان آیکون اپ نصب شده)
+- `logo-radar.png` — رادار + خط روند
 - `logo-candles.png` — کندل‌ها
-- `logo-pulse.png` — نبض بازار
+- `logo-pulse.png` — نبض بازار (این یکی به‌عنوان آیکون اپ نصب شده)
 - `logo-eye.png` — چشم رادار
 
 برای دیدن هر چهار طرح کنار هم: `radar/icons/logos-preview.png`.

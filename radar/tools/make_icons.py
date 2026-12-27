@@ -300,24 +300,24 @@ def main():
     chosen = None
     for fname, title, fn in VARIANTS:
         icon512 = compose(fn)
-        if fname == "logo-radar":
+        if fname == "logo-pulse":
             chosen = icon512
         save_png(icon512, OUT / (fname + ".png"), 512)
 
-    # فایل‌های نصب‌شده (از لوگوی اصلی = رادار + روند)
+    # فایل‌های نصب‌شده (از لوگوی اصلی = نبض بازار)
     save_png(chosen, OUT / "icon-512.png", 512)
     save_png(chosen, OUT / "icon-192.png", 192)
     # ماسک‌دار اندروید: تمام‌صفحه و محتوا کوچک‌تر (داخل ناحیهٔ امن)
-    maskable = compose(v_radar, content_scale=0.72, rounded=False)
+    maskable = compose(v_pulse, content_scale=0.72, rounded=False)
     save_png(maskable, OUT / "maskable-512.png", 512)
     save_png(maskable, OUT / "maskable-192.png", 192)
     # اپل: تمام‌صفحه (خود سیستم گرد می‌کند)
-    apple = compose(v_radar, rounded=False)
+    apple = compose(v_pulse, rounded=False)
     save_png(apple, OUT / "apple-touch-icon.png", 180)
     # فاوآیکون
     save_png(chosen, OUT / "favicon-32.png", 32)
     save_png(chosen, OUT / "favicon-48.png", 48)
-    ico_src = compose(v_radar)
+    ico_src = compose(v_pulse)
     ico_src.resize((256, 256), Image.LANCZOS).save(OUT / "favicon.ico", format="ICO",
                                                    sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])
     print("icons written to", OUT)
