@@ -2598,7 +2598,19 @@ def monitor_loop():
                     STATE["phase"] = "live"
                 time.sleep(1.3)
                 continue
-            items = fetch_watch()
+            src = "CDN"
+            try:
+                items = fetch_watch()
+            except Exception as e_watch:
+                # اگر CDN جواب نداد، دیده‌بان نسخهٔ قدیمی TSETMC را امتحان کن
+                items = []
+                try:
+                    items = fetch_watch_old(with_prices=True)
+                    src = "قدیمی"
+                except Exception:
+                    items = []
+                if not items:
+                    raise e_watch
             try:
                 ct = fetch_ct_all()
             except Exception as e:
@@ -2612,10 +2624,9 @@ def monitor_loop():
                     pass
             td = current_trade_day()
             rows = parse_watch(items, ct, de=td)
-            src = "CDN"
             # کنترل کیفیت: اگر ردیف کم آمد یا حجم/ارزش صفر بود، منبع قدیمی TSETMC هم خوانده و ادغام می‌شود
             _qp, q_traded = watch_quality(rows)
-            if len(rows) < 30 or (rows and q_traded < 0.2):
+            if src == "CDN" and (len(rows) < 30 or (rows and q_traded < 0.2)):
                 try:
                     old_items = fetch_watch_old(with_prices=True)
                     if old_items:
